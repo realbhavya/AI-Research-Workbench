@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+workspace/*
+!workspace/.gitkeep
+node_modules/
+frontend/dist/
+*.egg-info/
+.DS_Store

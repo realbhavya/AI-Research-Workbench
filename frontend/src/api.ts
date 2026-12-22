@@ -1,0 +1,487 @@
+import type {
+  ActivationPatchResponse,
+  CircuitDiscoverResponse,
+  CompareModelsResponse,
+  ContrastiveScanResponse,
+  SAEDecomposeResponse,
+  SteeringVectorInfo,
+  TraceReportResponse,
+  TraceRunRecord,
+  TraceRunResponse,
+  BranchesResponse,
+  CatalogResponse,
+  DormancyMode,
+  DormancySuggestResponse,
+  EdgeMode,
+  EvalDiffResponse,
+  GraphCascadeEvalResponse,
+  GraphCompatibilityResponse,
+  GraphRunResponse,
+  GraphSnapshotInfo,
+  HealthResponse,
+  LoadedModelSummary,
+  LoadModelPayload,
+  LoadModelResponse,
+  ModelGraphDef,
+  PresetInfo,
+  SkipMode,
+  SuggestMethod,
+  Zoom0Response,
+  Zoom1Response,
+  ArchApplyResponse,
+  ArchCodeResponse,
+  ArchRevertResponse,
+  ArchValidateResponse,
+  CustomOpBenchmarkResponse,
+  ExportPackageResponse,
+  ExportSummary,
+  InitNewPolicy,
+  PrecisionMode,
+  PrecisionResponse,
+  ScriptRunResponse,
+  TransferPolicy,
+  Zoom2Response,
+} from "./types";
+
+const BASE = "/api";
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      const txt = await res.text().catch(() => "");
+      if (txt) msg = txt;
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  health: () => req<HealthResponse>("/health"),
+  catalog: () => req<CatalogResponse>("/models/catalog"),
+  listModels: () => req<{ models: LoadedModelSummary[] }>("/models"),
+  loadModel: (payload: LoadModelPayload) =>
+    req<LoadModelResponse>("/models/load", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getZoom0: (modelId: string) =>
+    req<Zoom0Response>(`/models/${encodeURIComponent(modelId)}/graph?zoom=0`),
+  getZoom1: (modelId: string, node: string) =>
+    req<Zoom1Response>(
+      `/models/${encodeURIComponent(modelId)}/graph?zoom=1&node=${encodeURIComponent(node)}`
+    ),
+  getZoom2: (
+    modelId: string,
+    node: string,
+    outStart: number,
+    outCount: number,
+    inStart: number,
+    inCount: number
+  ) =>
+    req<Zoom2Response>(
+      `/models/${encodeURIComponent(modelId)}/graph?zoom=2&node=${encodeURIComponent(
+        node
+      )}&out_start=${outStart}&out_count=${outCount}&in_start=${inStart}&in_count=${inCount}`
+    ),
+
+  editParam: (
+    modelId: string,
+    payload: {
+      layer: string;
+      param: "weight" | "bias";
+      index: number[];
+      value: number;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<Record<string, unknown> & { impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/surgery/edit`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  editEdge: (
+    modelId: string,
+    payload: {
+      layer: string;
+      out_idx: number;
+      in_idx: number;
+      mode: EdgeMode;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<Record<string, unknown> & { impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/surgery/edge`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  addSkip: (
+    modelId: string,
+    payload: {
+      source_layer: string;
+      target_layer: string;
+      mode: SkipMode;
+      alpha: number;
+      connection_id?: string;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<Record<string, unknown> & { impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/surgery/skip/add`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  removeSkip: (
+    modelId: string,
+    payload: { connection_id: string; run_eval?: boolean }
+  ) =>
+    req<Record<string, unknown> & { impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/surgery/skip/remove`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  applyDormancy: (
+    modelId: string,
+    payload: {
+      layer: string;
+      mode: DormancyMode;
+      indices?: number[];
+      selector?: string;
+      solo?: boolean;
+      next_layer?: string;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<Record<string, unknown> & { impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/surgery/dormancy`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  suggestDormancy: (
+    modelId: string,
+    payload: { layer: string; method: SuggestMethod; top_k: number; prompt?: string }
+  ) =>
+    req<DormancySuggestResponse>(
+      `/models/${encodeURIComponent(modelId)}/dormancy/suggest`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  evalModel: (
+    modelId: string,
+    payload: { prompt?: string; max_new_tokens?: number; seed?: number } = {}
+  ) =>
+    req<EvalDiffResponse>(`/models/${encodeURIComponent(modelId)}/eval`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listBranches: (modelId: string) =>
+    req<BranchesResponse>(`/models/${encodeURIComponent(modelId)}/branches`),
+
+  commitBranch: (modelId: string, payload: { name: string; message?: string }) =>
+    req<Record<string, unknown>>(
+      `/models/${encodeURIComponent(modelId)}/branches/commit`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  checkoutBranch: (modelId: string, name: string) =>
+    req<Record<string, unknown>>(
+      `/models/${encodeURIComponent(modelId)}/branches/checkout`,
+      { method: "POST", body: JSON.stringify({ name }) }
+    ),
+
+  getModelScript: (modelId: string) =>
+    req<{ branch: string; script: string }>(
+      `/models/${encodeURIComponent(modelId)}/script`
+    ),
+
+  listPresets: (modelId: string) =>
+    req<{ presets: PresetInfo[] }>(
+      `/models/${encodeURIComponent(modelId)}/presets`
+    ),
+
+  createPreset: (modelId: string, payload: { name: string; description?: string }) =>
+    req<PresetInfo>(`/models/${encodeURIComponent(modelId)}/presets`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  applyPreset: (modelId: string, presetId: string) =>
+    req<Record<string, unknown>>(
+      `/models/${encodeURIComponent(modelId)}/presets/${encodeURIComponent(presetId)}/apply`,
+      { method: "POST" }
+    ),
+
+  deletePreset: (modelId: string, presetId: string) =>
+    req<{ deleted: string }>(
+      `/models/${encodeURIComponent(modelId)}/presets/${encodeURIComponent(presetId)}`,
+      { method: "DELETE" }
+    ),
+
+  listGraphs: () => req<{ graphs: ModelGraphDef[] }>("/graphs"),
+
+  saveGraph: (graph: ModelGraphDef) =>
+    req<{
+      status: string;
+      graph_id: string;
+      node_count: number;
+      edge_count: number;
+      model_count: number;
+      execution_order: string[];
+    }>("/graphs", { method: "POST", body: JSON.stringify(graph) }),
+
+  graphCompatibility: (graphId: string) =>
+    req<GraphCompatibilityResponse>(
+      `/graphs/${encodeURIComponent(graphId)}/compatibility`
+    ),
+
+  runGraph: (
+    graphId: string,
+    payload: {
+      inputs: Record<string, unknown>;
+      edited_model_ids?: string[];
+      max_new_tokens?: number;
+      seed?: number;
+    }
+  ) =>
+    req<GraphRunResponse>(`/graphs/${encodeURIComponent(graphId)}/run`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  evalGraph: (
+    graphId: string,
+    payload: { inputs: Record<string, unknown>; max_new_tokens?: number; seed?: number }
+  ) =>
+    req<GraphCascadeEvalResponse>(`/graphs/${encodeURIComponent(graphId)}/eval`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listSnapshots: (graphId: string) =>
+    req<{ snapshots: GraphSnapshotInfo[] }>(
+      `/graphs/${encodeURIComponent(graphId)}/snapshots`
+    ),
+
+  saveSnapshot: (
+    graphId: string,
+    payload: { snapshot_name: string; message?: string }
+  ) =>
+    req<GraphSnapshotInfo>(`/graphs/${encodeURIComponent(graphId)}/snapshots`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  restoreSnapshot: (graphId: string, snapshotName: string) =>
+    req<Record<string, unknown>>(
+      `/graphs/${encodeURIComponent(graphId)}/snapshots/${encodeURIComponent(
+        snapshotName
+      )}/restore`,
+      { method: "POST" }
+    ),
+
+  getGraphScript: (graphId: string) =>
+    req<{ graph_id: string; script: string }>(
+      `/graphs/${encodeURIComponent(graphId)}/script`
+    ),
+
+  // ---- Phase 2: Steering, Tracer, Patching, Contrastive, SAE, Circuit, Compare, Report ----
+  listSteering: (modelId: string) =>
+    req<{ model_id: string; steering_vectors: SteeringVectorInfo[] }>(
+      `/models/${encodeURIComponent(modelId)}/steering`
+    ),
+
+  setSteering: (
+    modelId: string,
+    payload: {
+      layer: string;
+      vector: number[];
+      alpha: number;
+      label?: string;
+      normalize?: boolean;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<Record<string, unknown> & { active_steering: SteeringVectorInfo[]; impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/steering/set`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  removeSteering: (modelId: string, layer: string, runEval = false) =>
+    req<Record<string, unknown> & { active_steering: SteeringVectorInfo[]; impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/steering/remove`,
+      { method: "POST", body: JSON.stringify({ layer, run_eval: runEval }) }
+    ),
+
+  clearSteering: (modelId: string) =>
+    req<{ cleared: number; active_steering: SteeringVectorInfo[] }>(
+      `/models/${encodeURIComponent(modelId)}/steering/clear`,
+      { method: "POST" }
+    ),
+
+  runTrace: (
+    modelId: string,
+    payload: { prompt?: string; layer?: string; top_k?: number; max_neurons?: number }
+  ) =>
+    req<TraceRunResponse>(`/models/${encodeURIComponent(modelId)}/trace/run`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  runPatch: (
+    modelId: string,
+    payload: {
+      layer?: string;
+      clean_prompt?: string;
+      corrupted_prompt?: string;
+      clean_sample_idx?: number;
+      corrupted_sample_idx?: number;
+      sweep_all_layers?: boolean;
+      max_neurons?: number;
+    }
+  ) =>
+    req<ActivationPatchResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/patch`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  runContrastive: (
+    modelId: string,
+    payload: {
+      layer: string;
+      target_prompts?: string[];
+      retain_prompts?: string[];
+      top_k?: number;
+    }
+  ) =>
+    req<ContrastiveScanResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/contrastive`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  runSae: (
+    modelId: string,
+    payload: {
+      layer: string;
+      prompt?: string;
+      latent_mult?: number;
+      l1_coef?: number;
+      steps?: number;
+      top_k_features?: number;
+    }
+  ) =>
+    req<SAEDecomposeResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/sae`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  discoverCircuit: (
+    modelId: string,
+    payload: { prompt?: string; keep_fraction?: number }
+  ) =>
+    req<CircuitDiscoverResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/circuit`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  compareModels: (payload: {
+    model_id_a: string;
+    model_id_b: string;
+    prompt?: string;
+  }) =>
+    req<CompareModelsResponse>(`/trace/compare`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  generateReport: (
+    modelId: string,
+    payload: { title?: string; prompt?: string; include_trace?: boolean; include_patch?: boolean }
+  ) =>
+    req<TraceReportResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/report`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  listTraceRuns: (modelId: string) =>
+    req<{ model_id: string; runs: TraceRunRecord[] }>(
+      `/models/${encodeURIComponent(modelId)}/trace/runs`
+    ),
+
+  deleteTraceRun: (modelId: string, runId: string) =>
+    req<{ deleted: string }>(
+      `/models/${encodeURIComponent(modelId)}/trace/runs/${encodeURIComponent(runId)}`,
+      { method: "DELETE" }
+    ),
+
+  // -------------------- Phase 3: Synced Code Editor, Precision, Bench & Export --------------------
+  getArchCode: (modelId: string) =>
+    req<ArchCodeResponse>(`/models/${encodeURIComponent(modelId)}/arch/code`),
+  validateArchCode: (
+    modelId: string,
+    body: { code: string; transfer_policy?: TransferPolicy; init_new?: InitNewPolicy; timeout_s?: number }
+  ) =>
+    req<ArchValidateResponse>(`/models/${encodeURIComponent(modelId)}/arch/validate`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyArchCode: (
+    modelId: string,
+    body: { code: string; transfer_policy?: TransferPolicy; init_new?: InitNewPolicy; timeout_s?: number; run_eval?: boolean }
+  ) =>
+    req<ArchApplyResponse>(`/models/${encodeURIComponent(modelId)}/arch/apply`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revertArchCode: (modelId: string, body: { to_base?: boolean; run_eval?: boolean }) =>
+    req<ArchRevertResponse>(`/models/${encodeURIComponent(modelId)}/arch/revert`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  runScriptSandbox: (modelId: string, body: { script: string; run_eval?: boolean }) =>
+    req<ScriptRunResponse>(`/models/${encodeURIComponent(modelId)}/script/run`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  setPrecision: (
+    modelId: string,
+    body: { layer: string; precision: PrecisionMode; run_eval?: boolean }
+  ) =>
+    req<PrecisionResponse>(`/models/${encodeURIComponent(modelId)}/precision`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resetPrecision: (modelId: string) =>
+    req<{ cleared: number; precision_map: Record<string, PrecisionMode> }>(
+      `/models/${encodeURIComponent(modelId)}/precision/reset`,
+      { method: "POST" }
+    ),
+  benchCustomOp: (
+    modelId: string,
+    body: { layer: string; expr: string; iters?: number }
+  ) =>
+    req<CustomOpBenchmarkResponse>(`/models/${encodeURIComponent(modelId)}/bench/custom_op`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  exportPackage: (modelId: string, body: { export_name?: string }) =>
+    req<ExportPackageResponse>(`/models/${encodeURIComponent(modelId)}/export`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listExports: (modelId: string) =>
+    req<{ model_id: string; exports: ExportSummary[] }>(
+      `/models/${encodeURIComponent(modelId)}/exports`
+    ),
+  getExportDownloadUrl: (modelId: string, exportName: string) =>
+    `/api/models/${encodeURIComponent(modelId)}/exports/${encodeURIComponent(exportName)}/download`,
+};

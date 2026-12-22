@@ -1,0 +1,1415 @@
+import copy
+import re
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from app.engine.store import WorkspaceStore, validate_name
+from app.models.toy import build_toy_model
+
+
+def is_conv1d(mod: nn.Module) -> bool:
+    return mod.__class__.__name__ == "Conv1D"
+
+
+def is_inspectable_layer(mod: nn.Module) -> bool:
+    return isinstance(mod, nn.Linear) or is_conv1d(mod)
+
+
+def get_model_device(model: nn.Module) -> torch.device:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+def get_layer_dims(mod: nn.Module) -> Tuple[int, int]:
+    """Returns (in_features, out_features)."""
+    if isinstance(mod, nn.Linear):
+        return int(mod.in_features), int(mod.out_features)
+    if is_conv1d(mod):
+        return int(mod.weight.shape[0]), int(mod.weight.shape[1])
+    raise TypeError(f"Unsupported module type: {type(mod)}")
+
+
+def get_canonical_weight(mod: nn.Module) -> torch.Tensor:
+    """Always returns shape (out_features, in_features)."""
+    if isinstance(mod, nn.Linear):
+        return mod.weight.detach()
+    if is_conv1d(mod):
+        return mod.weight.detach().T
+    raise TypeError(f"Unsupported module type: {type(mod)}")
+
+
+def set_canonical_weight_value(
+    mod: nn.Module, out_idx: int, in_idx: int, value: float
+) -> None:
+    if isinstance(mod, nn.Linear):
+        mod.weight.data[out_idx, in_idx] = value
+    elif is_conv1d(mod):
+        mod.weight.data[in_idx, out_idx] = value
+    else:
+        raise TypeError(f"Unsupported module type: {type(mod)}")
+
+
+def zero_output_neuron(mod: nn.Module, out_idx: int) -> None:
+    if isinstance(mod, nn.Linear):
+        mod.weight.data[out_idx, :] = 0.0
+    elif is_conv1d(mod):
+        mod.weight.data[:, out_idx] = 0.0
+    if getattr(mod, "bias", None) is not None:
+        mod.bias.data[out_idx] = 0.0
+
+
+def restore_output_neuron_from(
+    target_mod: nn.Module,
+    base_mod: nn.Module,
+    cur_out: int,
+    orig_out: int,
+    orig_in_map: List[int],
+) -> None:
+    orig_in_t = torch.tensor(orig_in_map, dtype=torch.long, device=base_mod.weight.device)
+    if isinstance(target_mod, nn.Linear):
+        target_mod.weight.data[cur_out, :] = base_mod.weight.data[orig_out, orig_in_t].to(
+            target_mod.weight.device, target_mod.weight.dtype
+        )
+    elif is_conv1d(target_mod):
+        target_mod.weight.data[:, cur_out] = base_mod.weight.data[orig_in_t, orig_out].to(
+            target_mod.weight.device, target_mod.weight.dtype
+        )
+    if (
+        getattr(target_mod, "bias", None) is not None
+        and getattr(base_mod, "bias", None) is not None
+    ):
+        target_mod.bias.data[cur_out] = base_mod.bias.data[orig_out].to(
+            target_mod.bias.device, target_mod.bias.dtype
+        )
+
+
+PRECISION_BITS = {"FP32": 32, "BF16": 16, "INT8": 8, "INT4": 4}
+
+
+def quantize_weight_sim(w: torch.Tensor, precision: str) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Reversible simulated per-row quantization returning (fake_quant_fp32_weight, metrics)."""
+    prec = precision.upper()
+    if prec not in PRECISION_BITS:
+        raise ValueError(f"Unsupported precision '{precision}'. Choose FP32, BF16, INT8, or INT4.")
+    w_f = w.detach().cpu().float()
+    numel = w_f.numel()
+    fp32_bytes = numel * 4
+    bits = PRECISION_BITS[prec]
+    q_bytes = max(1, (numel * bits + 7) // 8)
+
+    if prec == "FP32":
+        return w_f.clone(), {
+            "precision": "FP32",
+            "bits": 32,
+            "weight_mse": 0.0,
+            "max_abs_err": 0.0,
+            "snr_db": None,
+            "compression_ratio": 1.0,
+            "est_bytes_saved": 0,
+        }
+
+    if prec == "BF16":
+        q = w_f.to(torch.bfloat16).to(torch.float32)
+    else:
+        qmax = 127.0 if prec == "INT8" else 7.0
+        max_abs = w_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
+        scale = max_abs / qmax
+        q = torch.round(w_f / scale).clamp(-qmax, qmax) * scale
+
+    err = q - w_f
+    mse = float((err ** 2).mean().item())
+    max_err = float(err.abs().max().item())
+    sig_pow = float((w_f ** 2).mean().item())
+    snr = float(10.0 * np.log10(max(sig_pow, 1e-12) / max(mse, 1e-12))) if mse > 0 else 99.0
+    return q, {
+        "precision": prec,
+        "bits": bits,
+        "weight_mse": round(mse, 8),
+        "max_abs_err": round(max_err, 6),
+        "snr_db": round(snr, 2),
+        "compression_ratio": round(fp32_bytes / float(q_bytes), 2),
+        "est_bytes_saved": int(max(0, fp32_bytes - q_bytes)),
+    }
+
+
+def _set_canonical_weight_tensor(mod: nn.Module, w_canon: torch.Tensor) -> None:
+    if isinstance(mod, nn.Linear):
+        mod.weight.data.copy_(w_canon.to(device=mod.weight.device, dtype=mod.weight.dtype))
+    elif is_conv1d(mod):
+        mod.weight.data.copy_(w_canon.T.to(device=mod.weight.device, dtype=mod.weight.dtype))
+    else:
+        raise TypeError(f"Unsupported module type: {type(mod)}")
+
+
+def parse_indices(indices: List[int], selector: Optional[str]) -> List[int]:
+    """Combines explicit index list with optional range syntax (e.g. '0, 2, 4-6')."""
+    combined = set(indices)
+    if selector:
+        for token in re.split(r"[,\s]+", selector.strip()):
+            if not token:
+                continue
+            if "-" in token:
+                parts = token.split("-", 1)
+                if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                    raise ValueError(f"Invalid range token '{token}' in selector.")
+                start, end = int(parts[0]), int(parts[1])
+                if start > end:
+                    raise ValueError(f"Range start > end in '{token}'.")
+                combined.update(range(start, end + 1))
+            elif token.isdigit():
+                combined.add(int(token))
+            else:
+                raise ValueError(f"Invalid selector token '{token}'.")
+    return sorted(combined)
+
+
+def get_module(root: nn.Module, name: str) -> nn.Module:
+    cur = root
+    for part in name.split("."):
+        cur = getattr(cur, part)
+    return cur
+
+
+def set_module(root: nn.Module, name: str, new_mod: nn.Module) -> None:
+    parts = name.split(".")
+    parent = root
+    for part in parts[:-1]:
+        parent = getattr(parent, part)
+    parent._modules[parts[-1]] = new_mod
+
+
+def _make_conv1d(nf: int, nx: int, device: torch.device, dtype: torch.dtype) -> nn.Module:
+    from transformers.pytorch_utils import Conv1D
+
+    mod = Conv1D(nf, nx)
+    return mod.to(device=device, dtype=dtype)
+
+
+def _apply_physical_slice_pair(
+    model: nn.Module, layer: str, next_layer: str, keep: List[int]
+) -> None:
+    mod = get_module(model, layer)
+    nmod = get_module(model, next_layer)
+    in_d, out_d = get_layer_dims(mod)
+    n_in_d, n_out_d = get_layer_dims(nmod)
+    if out_d != n_in_d:
+        raise ValueError(
+            f"Layer '{layer}' out_features ({out_d}) != '{next_layer}' in_features ({n_in_d})."
+        )
+    if not keep:
+        raise ValueError("Cannot physically slice all neurons; keep at least 1.")
+    keep_t = torch.tensor(keep, dtype=torch.long, device=mod.weight.device)
+    has_bias = getattr(mod, "bias", None) is not None
+    dev, dt = mod.weight.device, mod.weight.dtype
+
+    if isinstance(mod, nn.Linear):
+        new_mod: nn.Module = nn.Linear(in_d, len(keep), bias=has_bias).to(dev, dt)
+        new_mod.weight.data.copy_(mod.weight.data[keep_t, :])
+        if has_bias:
+            new_mod.bias.data.copy_(mod.bias.data[keep_t])
+    elif is_conv1d(mod):
+        new_mod = _make_conv1d(len(keep), in_d, dev, dt)
+        new_mod.weight.data.copy_(mod.weight.data[:, keep_t])
+        if has_bias:
+            new_mod.bias.data.copy_(mod.bias.data[keep_t])
+    else:
+        raise TypeError(f"Unsupported layer type: {type(mod)}")
+    set_module(model, layer, new_mod)
+
+    n_has_bias = getattr(nmod, "bias", None) is not None
+    ndev, ndt = nmod.weight.device, nmod.weight.dtype
+    nkeep_t = torch.tensor(keep, dtype=torch.long, device=ndev)
+    if isinstance(nmod, nn.Linear):
+        new_nmod: nn.Module = nn.Linear(len(keep), n_out_d, bias=n_has_bias).to(ndev, ndt)
+        new_nmod.weight.data.copy_(nmod.weight.data[:, nkeep_t])
+        if n_has_bias:
+            new_nmod.bias.data.copy_(nmod.bias.data)
+    elif is_conv1d(nmod):
+        new_nmod = _make_conv1d(n_out_d, len(keep), ndev, ndt)
+        new_nmod.weight.data.copy_(nmod.weight.data[nkeep_t, :])
+        if n_has_bias:
+            new_nmod.bias.data.copy_(nmod.bias.data)
+    else:
+        raise TypeError(f"Unsupported downstream layer type: {type(nmod)}")
+    set_module(model, next_layer, new_nmod)
+
+
+def _auto_device(requested: Optional[str]) -> str:
+    if requested:
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+class ModelSession:
+    def __init__(
+        self,
+        model_id: str,
+        model_key: str,
+        source_type: str,
+        device: str,
+        store: WorkspaceStore,
+        checkpoint_path: Optional[str] = None,
+        local_files_only: bool = False,
+    ) -> None:
+        validate_name(model_id, "model_id")
+        self.model_id = model_id
+        self.model_key = model_key
+        self.source_type = source_type
+        self.device = device
+        self.store = store
+        self.checkpoint_path = checkpoint_path
+        self.local_files_only = local_files_only
+
+        self.tokenizer: Any = None
+        self.base_model, self.meta = self._load_base_model()
+        self.base_model = self.base_model.to("cpu").eval()
+        self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
+
+        self.layer_names: List[str] = self._discover_layers(self.base_model)
+        self.paired_next: Dict[str, str] = self._infer_paired_layers()
+
+        # Index maps allow physical slicing without breaking baseline comparisons or diffs
+        self.orig_out_map: Dict[str, List[int]] = {}
+        self.orig_in_map: Dict[str, List[int]] = {}
+        self._reset_index_maps()
+
+        self.soft_masks: Dict[str, torch.Tensor] = {}                 # layer -> (out_dim,)
+        self.dormancy_meta: Dict[str, Dict[str, Any]] = {}
+        self.edge_soft_mutes: Dict[str, Dict[str, float]] = {}        # layer -> {"o:i": orig_val}
+        self.extra_connections: List[Dict[str, Any]] = []
+        self.extra_conn_weights: Dict[str, torch.Tensor] = {}         # conn_id -> (dst_out, src_out)
+        self.slices: List[Dict[str, Any]] = []
+        self.steering_vectors: Dict[str, Dict[str, Any]] = {}
+        self.precision_map: Dict[str, str] = {}
+        self._fp32_weight_backups: Dict[str, torch.Tensor] = {}
+        self.arch_source: Optional[str] = None
+        self.arch_history: List[Dict[str, Any]] = []  # layer -> {'vector': Tensor, 'alpha': float, 'label': str}
+
+        self._hooks: List[Any] = []
+        self._last_act_hist: Dict[str, Any] = {}
+        self._eval_base_cache: Dict[str, Any] = {}
+
+        self.current_branch: str = "main"
+        self.script_lines: List[str] = self._initial_script_lines()
+
+        self._install_hooks()
+
+        # Persist pristine baseline branch 'main' if missing so checkout always works
+        existing = {b["name"] for b in self.store.list_branches(self.model_id)}
+        if "main" not in existing:
+            self.commit_branch("main", "Initial pristine baseline")
+
+    def _reset_index_maps(self) -> None:
+        self.orig_out_map = {}
+        self.orig_in_map = {}
+        for name in self.layer_names:
+            in_d, out_d = get_layer_dims(get_module(self.base_model, name))
+            self.orig_in_map[name] = list(range(in_d))
+            self.orig_out_map[name] = list(range(out_d))
+
+    def _initial_script_lines(self) -> List[str]:
+        return [
+            f"# Auto-generated surgery replay script for model '{self.model_id}' ({self.model_key})",
+            f"# Source: {self.source_type} | Branch: main",
+            "from app.engine.runtime import SessionRegistry",
+            f"# session = registry.load(model_key={self.model_key!r}, source_type={self.source_type!r}, model_id={self.model_id!r})",
+        ]
+
+    def _load_base_model(self) -> Tuple[nn.Module, Dict[str, Any]]:
+        if self.source_type == "builtin":
+            if self.model_key in ("xor_mlp", "mod_add_mlp"):
+                return build_toy_model(self.model_key)
+            if self.model_key == "gpt2":
+                return self._load_hf_causal_lm("gpt2")
+            raise ValueError(
+                f"Unknown built-in model_key '{self.model_key}'. Choose xor_mlp, mod_add_mlp, or gpt2."
+            )
+
+        if self.source_type == "huggingface":
+            return self._load_hf_causal_lm(self.model_key)
+
+        if self.source_type == "safetensors_overlay":
+            if not self.checkpoint_path:
+                raise ValueError("checkpoint_path is required for source_type='safetensors_overlay'.")
+            if self.model_key in ("xor_mlp", "mod_add_mlp"):
+                model, meta = build_toy_model(self.model_key)
+            else:
+                model, meta = self._load_hf_causal_lm(self.model_key)
+            if self.checkpoint_path.endswith(".safetensors"):
+                from safetensors.torch import load_file
+                sd = load_file(self.checkpoint_path)
+            else:
+                sd = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
+            model.load_state_dict(sd, strict=False)
+            meta["overlay_path"] = self.checkpoint_path
+            return model, meta
+
+        raise ValueError(f"Unsupported source_type: '{self.source_type}'.")
+
+    def _load_hf_causal_lm(self, repo_or_path: str) -> Tuple[nn.Module, Dict[str, Any]]:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(
+            repo_or_path, local_files_only=self.local_files_only
+        )
+        if tok.pad_token_id is None:
+            tok.pad_token = tok.eos_token
+        model = AutoModelForCausalLM.from_pretrained(
+            repo_or_path, local_files_only=self.local_files_only
+        )
+        self.tokenizer = tok
+        arch = getattr(model.config, "model_type", "causal_lm")
+        return model, {
+            "task": "causal_lm",
+            "arch_family": f"hf_{arch}",
+            "default_prompt": "The capital of France is",
+            "vocab_size": int(getattr(model.config, "vocab_size", 0)),
+        }
+
+    def _discover_layers(self, model: nn.Module) -> List[str]:
+        return [
+            name
+            for name, mod in model.named_modules()
+            if name and is_inspectable_layer(mod)
+        ]
+
+    def _infer_paired_layers_for(self, model: nn.Module) -> Dict[str, str]:
+        pairs: Dict[str, str] = {}
+        names = self._discover_layers(model)
+        names_set = set(names)
+        for i, name in enumerate(names):
+            if name.endswith('.c_fc'):
+                cand = name[:-5] + '.c_proj'
+                if cand in names_set:
+                    pairs[name] = cand
+                    continue
+            if name.endswith('.gate_proj') or name.endswith('.up_proj'):
+                prefix = name.rsplit('.', 1)[0]
+                cand = f'{prefix}.down_proj'
+                if cand in names_set:
+                    pairs[name] = cand
+                    continue
+            if i + 1 < len(names):
+                nxt = names[i + 1]
+                _, out_d = get_layer_dims(get_module(model, name))
+                n_in_d, _ = get_layer_dims(get_module(model, nxt))
+                if out_d == n_in_d:
+                    pairs[name] = nxt
+        return pairs
+
+    def _infer_paired_layers(self) -> Dict[str, str]:
+        """Infers valid downstream layers for paired physical_slice operations."""
+        pairs: Dict[str, str] = {}
+        names_set = set(self.layer_names)
+        for i, name in enumerate(self.layer_names):
+            # Transformer conventions first
+            if name.endswith(".c_fc"):
+                cand = name[:-5] + ".c_proj"
+                if cand in names_set:
+                    pairs[name] = cand
+                    continue
+            if name.endswith(".gate_proj") or name.endswith(".up_proj"):
+                prefix = name.rsplit(".", 1)[0]
+                cand = f"{prefix}.down_proj"
+                if cand in names_set:
+                    pairs[name] = cand
+                    continue
+            if i + 1 < len(self.layer_names):
+                nxt = self.layer_names[i + 1]
+                _, out_d = get_layer_dims(get_module(self.base_model, name))
+                n_in_d, _ = get_layer_dims(get_module(self.base_model, nxt))
+                if out_d == n_in_d:
+                    pairs[name] = nxt
+        return pairs
+
+    # -------------------- Hooks: Soft Masks + Skip Connections --------------------
+
+    def _clear_hooks(self) -> None:
+        for h in self._hooks:
+            h.remove()
+        self._hooks.clear()
+
+    def _install_hooks(self) -> None:
+        self._clear_hooks()
+        skip_buf: Dict[str, torch.Tensor] = {}
+
+        src_conns: Dict[str, List[Dict[str, Any]]] = {}
+        dst_conns: Dict[str, List[Dict[str, Any]]] = {}
+        for conn in self.extra_connections:
+            src_conns.setdefault(conn["source_layer"], []).append(conn)
+            dst_conns.setdefault(conn["target_layer"], []).append(conn)
+
+        for name in self.layer_names:
+            mask = self.soft_masks.get(name)
+            steer = self.steering_vectors.get(name)
+            s_list = src_conns.get(name, [])
+            d_list = dst_conns.get(name, [])
+            if mask is None and steer is None and not s_list and not d_list:
+                continue
+
+            mod = get_module(self.active_model, name)
+
+            def _make_hook(
+                _layer: str,
+                _mask_cpu: Optional[torch.Tensor],
+                _steer: Optional[Dict[str, Any]],
+                _s_list: List[Dict[str, Any]],
+                _d_list: List[Dict[str, Any]],
+            ):
+                def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+                    is_tuple = isinstance(out, tuple)
+                    t = out[0] if is_tuple else out
+
+                    # 1. Apply incoming skip connections into target layer output
+                    for conn in _d_list:
+                        cid = conn["id"]
+                        if cid not in skip_buf:
+                            continue
+                        src_t = skip_buf[cid]
+                        if src_t.shape[:-1] != t.shape[:-1]:
+                            continue
+                        src_t = src_t.to(device=t.device, dtype=t.dtype)
+                        if conn["mode"] == "direct":
+                            if src_t.shape[-1] == t.shape[-1]:
+                                t = t + float(conn["alpha"]) * src_t
+                        elif conn["mode"] == "projected":
+                            w = self.extra_conn_weights.get(cid)
+                            if w is not None and w.shape == (t.shape[-1], src_t.shape[-1]):
+                                t = t + F.linear(src_t, w.to(device=t.device, dtype=t.dtype))
+
+                    # 2. Apply reversible concept steering vector (additive hook)
+                    if _steer is not None:
+                        vec = _steer["vector"]
+                        if vec.shape[0] == t.shape[-1]:
+                            t = t + float(_steer["alpha"]) * vec.to(device=t.device, dtype=t.dtype)
+
+                    # 3. Apply neuron-level soft mask
+                    if _mask_cpu is not None and _mask_cpu.shape[0] == t.shape[-1]:
+                        m = _mask_cpu.to(device=t.device, dtype=t.dtype)
+                        t = t * m
+
+                    # 3. Publish masked output for downstream skip connections
+                    for conn in _s_list:
+                        skip_buf[conn["id"]] = t
+
+                    if is_tuple:
+                        return (t,) + out[1:]
+                    return t
+
+                return _hook
+
+            self._hooks.append(mod.register_forward_hook(_make_hook(name, mask, steer, s_list, d_list)))
+
+    # -------------------- Direct Parameter, Edge & Skip Surgery --------------------
+
+    def edit_parameter(
+        self, layer: str, param: str, index: List[int], value: float
+    ) -> Dict[str, Any]:
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        mod = get_module(self.active_model, layer)
+        in_d, out_d = get_layer_dims(mod)
+
+        if param == "weight":
+            if len(index) != 2:
+                raise ValueError("Weight edit requires index=[out_idx, in_idx].")
+            o, i = int(index[0]), int(index[1])
+            if not (0 <= o < out_d and 0 <= i < in_d):
+                raise IndexError(f"Weight index [{o}, {i}] out of bounds for shape ({out_d}, {in_d}).")
+            old_val = float(get_canonical_weight(mod)[o, i].item())
+            set_canonical_weight_value(mod, o, i, float(value))
+            self.edge_soft_mutes.get(layer, {}).pop(f"{o}:{i}", None)
+            self.script_lines.append(
+                f"session.edit_parameter({layer!r}, 'weight', [{o}, {i}], {float(value)!r})"
+            )
+            return {
+                "layer": layer,
+                "param": "weight",
+                "index": [o, i],
+                "old_value": round(old_val, 6),
+                "new_value": round(float(value), 6),
+            }
+
+        if param == "bias":
+            if getattr(mod, "bias", None) is None:
+                raise ValueError(f"Layer '{layer}' has no bias parameter.")
+            if len(index) != 1:
+                raise ValueError("Bias edit requires index=[out_idx].")
+            o = int(index[0])
+            if not (0 <= o < out_d):
+                raise IndexError(f"Bias index [{o}] out of bounds for dim {out_d}.")
+            old_val = float(mod.bias.data[o].item())
+            mod.bias.data[o] = float(value)
+            self.script_lines.append(
+                f"session.edit_parameter({layer!r}, 'bias', [{o}], {float(value)!r})"
+            )
+            return {
+                "layer": layer,
+                "param": "bias",
+                "index": [o],
+                "old_value": round(old_val, 6),
+                "new_value": round(float(value), 6),
+            }
+
+        raise ValueError(f"Unsupported param: '{param}'.")
+
+    def edit_edge(
+        self, layer: str, out_idx: int, in_idx: int, mode: str
+    ) -> Dict[str, Any]:
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        mod = get_module(self.active_model, layer)
+        in_d, out_d = get_layer_dims(mod)
+        if not (0 <= out_idx < out_d and 0 <= in_idx < in_d):
+            raise IndexError(f"Edge [{out_idx}, {in_idx}] out of bounds for ({out_d}, {in_d}).")
+
+        key = f"{out_idx}:{in_idx}"
+        if layer in self._fp32_weight_backups:
+            self._fp32_weight_backups.pop(layer, None)
+            self.precision_map.pop(layer, None)
+        layer_mutes = self.edge_soft_mutes.setdefault(layer, {})
+        old_val = float(get_canonical_weight(mod)[out_idx, in_idx].item())
+
+        if mode == "soft_mute":
+            if key not in layer_mutes:
+                layer_mutes[key] = old_val
+            set_canonical_weight_value(mod, out_idx, in_idx, 0.0)
+            new_val = 0.0
+        elif mode == "hard_zero":
+            layer_mutes.pop(key, None)
+            set_canonical_weight_value(mod, out_idx, in_idx, 0.0)
+            new_val = 0.0
+        elif mode == "restore":
+            if key in layer_mutes:
+                new_val = float(layer_mutes.pop(key))
+            else:
+                try:
+                    base_mod = get_module(self.base_model, layer)
+                    orig_o = self.orig_out_map[layer][out_idx]
+                    orig_i = self.orig_in_map[layer][in_idx]
+                    new_val = float(get_canonical_weight(base_mod)[orig_o, orig_i].item())
+                except (AttributeError, KeyError, IndexError):
+                    new_val = old_val
+            set_canonical_weight_value(mod, out_idx, in_idx, new_val)
+        else:
+            raise ValueError(f"Unknown edge surgery mode: '{mode}'.")
+
+        self.script_lines.append(
+            f"session.edit_edge({layer!r}, {out_idx}, {in_idx}, {mode!r})"
+        )
+        return {
+            "layer": layer,
+            "out_idx": out_idx,
+            "in_idx": in_idx,
+            "mode": mode,
+            "old_value": round(old_val, 6),
+            "new_value": round(new_val, 6),
+        }
+
+    def add_skip_connection(
+        self,
+        source_layer: str,
+        target_layer: str,
+        mode: str = "direct",
+        alpha: float = 0.0,
+        connection_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if source_layer not in self.layer_names:
+            raise KeyError(f"Source layer '{source_layer}' not found.")
+        if target_layer not in self.layer_names:
+            raise KeyError(f"Target layer '{target_layer}' not found.")
+        src_pos = self.layer_names.index(source_layer)
+        dst_pos = self.layer_names.index(target_layer)
+        if src_pos >= dst_pos:
+            raise ValueError("source_layer must appear strictly before target_layer.")
+
+        _, src_out = get_layer_dims(get_module(self.active_model, source_layer))
+        _, dst_out = get_layer_dims(get_module(self.active_model, target_layer))
+
+        if mode == "direct" and src_out != dst_out:
+            raise ValueError(
+                f"Direct skip requires matching dims ({src_out} != {dst_out}). Use mode='projected'."
+            )
+
+        cid = connection_id or f"skip_{uuid.uuid4().hex[:6]}"
+        validate_name(cid, "connection_id")
+        if any(c["id"] == cid for c in self.extra_connections):
+            raise ValueError(f"Skip connection '{cid}' already exists.")
+
+        conn = {
+            "id": cid,
+            "source_layer": source_layer,
+            "target_layer": target_layer,
+            "mode": mode,
+            "alpha": float(alpha),
+            "src_out": src_out,
+            "dst_out": dst_out,
+        }
+        self.extra_connections.append(conn)
+        if mode == "projected":
+            self.extra_conn_weights[cid] = torch.zeros(dst_out, src_out, dtype=torch.float32)
+
+        self._install_hooks()
+        self.script_lines.append(
+            f"session.add_skip_connection({source_layer!r}, {target_layer!r}, mode={mode!r}, alpha={float(alpha)!r}, connection_id={cid!r})"
+        )
+        return {"added": conn, "extra_connections": self.extra_connections}
+
+    def remove_skip_connection(self, connection_id: str) -> Dict[str, Any]:
+        idx = next(
+            (i for i, c in enumerate(self.extra_connections) if c["id"] == connection_id),
+            None,
+        )
+        if idx is None:
+            raise KeyError(f"Skip connection '{connection_id}' not found.")
+        removed = self.extra_connections.pop(idx)
+        self.extra_conn_weights.pop(connection_id, None)
+        self._install_hooks()
+        self.script_lines.append(f"session.remove_skip_connection({connection_id!r})")
+        return {"removed": removed, "extra_connections": self.extra_connections}
+
+    # -------------------- Manual Dormancy & Physical Slicing --------------------
+
+    def apply_dormancy(
+        self,
+        layer: str,
+        mode: str,
+        indices: List[int],
+        selector: Optional[str] = None,
+        solo: bool = False,
+        next_layer: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        mod = get_module(self.active_model, layer)
+        if layer in self._fp32_weight_backups:
+            self._fp32_weight_backups.pop(layer, None)
+            self.precision_map.pop(layer, None)
+        try:
+            base_mod = get_module(self.base_model, layer)
+        except (AttributeError, KeyError, IndexError):
+            base_mod = mod
+        in_d, out_d = get_layer_dims(mod)
+
+        parsed = parse_indices(indices, selector)
+        for idx in parsed:
+            if not (0 <= idx < out_d):
+                raise ValueError(f"Neuron index {idx} out of range [0, {out_d - 1}] for '{layer}'.")
+
+        targets = (
+            [i for i in range(out_d) if i not in set(parsed)]
+            if solo
+            else parsed
+        )
+
+        if mode == "active":
+            if layer in self.soft_masks:
+                for i in targets:
+                    self.soft_masks[layer][i] = 1.0
+                if torch.all(self.soft_masks[layer] == 1.0):
+                    self.soft_masks.pop(layer, None)
+            for i in targets:
+                restore_output_neuron_from(
+                    mod, base_mod, i, self.orig_out_map[layer][i], self.orig_in_map[layer]
+                )
+            self._install_hooks()
+            muted = (
+                []
+                if layer not in self.soft_masks
+                else torch.where(self.soft_masks[layer] == 0.0)[0].tolist()
+            )
+            self.dormancy_meta[layer] = {
+                "mode": "soft_mute" if muted else "active",
+                "muted_indices": muted,
+            }
+            self.script_lines.append(
+                f"session.apply_dormancy({layer!r}, 'active', {parsed!r}, solo={solo!r})"
+            )
+            return {"layer": layer, "mode": mode, "affected_indices": targets, "muted_indices": muted}
+
+        if mode == "soft_mute":
+            mask = self.soft_masks.get(layer)
+            if mask is None or mask.shape[0] != out_d:
+                mask = torch.ones(out_d, dtype=torch.float32)
+            for i in targets:
+                mask[i] = 0.0
+            if torch.all(mask == 1.0):
+                self.soft_masks.pop(layer, None)
+                muted = []
+            else:
+                self.soft_masks[layer] = mask
+                muted = torch.where(mask == 0.0)[0].tolist()
+            self.dormancy_meta[layer] = {"mode": "soft_mute" if muted else "active", "muted_indices": muted}
+            self._install_hooks()
+            self.script_lines.append(
+                f"session.apply_dormancy({layer!r}, 'soft_mute', {parsed!r}, solo={solo!r})"
+            )
+            return {"layer": layer, "mode": mode, "affected_indices": targets, "muted_indices": muted}
+
+        if mode == "hard_zero":
+            for i in targets:
+                zero_output_neuron(mod, i)
+            self.dormancy_meta[layer] = {"mode": "hard_zero", "muted_indices": targets}
+            self.script_lines.append(
+                f"session.apply_dormancy({layer!r}, 'hard_zero', {parsed!r}, solo={solo!r})"
+            )
+            return {"layer": layer, "mode": mode, "affected_indices": targets}
+
+        if mode == "physical_slice":
+            pair = next_layer or self.paired_next.get(layer)
+            if not pair or pair not in self.layer_names:
+                raise ValueError(
+                    f"No valid downstream paired layer found for '{layer}'. Pass next_layer explicitly."
+                )
+            for c in self.extra_connections:
+                if c["source_layer"] in (layer, pair) or c["target_layer"] in (layer, pair):
+                    raise ValueError(
+                        f"Remove extra skip connection '{c['id']}' referencing '{layer}'/'{pair}' before physical slicing."
+                    )
+            remove_set = set(targets)
+            keep = [i for i in range(out_d) if i not in remove_set]
+            if not keep:
+                raise ValueError("Cannot physically slice all neurons; at least 1 must remain.")
+            params_before = sum(p.numel() for p in self.active_model.parameters())
+            _apply_physical_slice_pair(self.active_model, layer, pair, keep)
+            params_after = sum(p.numel() for p in self.active_model.parameters())
+
+            # Update index maps & soft mask & edge mute maps
+            self.orig_out_map[layer] = [self.orig_out_map[layer][i] for i in keep]
+            self.orig_in_map[pair] = [self.orig_in_map[pair][i] for i in keep]
+            self.edge_soft_mutes.pop(layer, None)
+            self.steering_vectors.pop(layer, None)
+            self.edge_soft_mutes.pop(pair, None)
+
+            if layer in self.soft_masks:
+                sliced_mask = self.soft_masks[layer][torch.tensor(keep, dtype=torch.long)]
+                if torch.all(sliced_mask == 1.0):
+                    self.soft_masks.pop(layer, None)
+                else:
+                    self.soft_masks[layer] = sliced_mask
+
+            self.slices.append({"layer": layer, "next_layer": pair, "keep": keep})
+            self.dormancy_meta[layer] = {"mode": "physical_slice", "muted_indices": []}
+            self._install_hooks()
+            self.script_lines.append(
+                f"session.apply_dormancy({layer!r}, 'physical_slice', {parsed!r}, solo={solo!r}, next_layer={pair!r})"
+            )
+            return {
+                "layer": layer,
+                "next_layer": pair,
+                "mode": mode,
+                "out_dim_before": out_d,
+                "out_dim_after": len(keep),
+                "params_saved": params_before - params_after,
+            }
+
+        raise ValueError(f"Unknown dormancy mode: '{mode}'.")
+
+    # -------------------- Opt-In Read-Only Dormancy Suggestions --------------------
+
+    def suggest_dormant_candidates(
+        self, layer: str, method: str = "wanda", top_k: int = 5, prompt: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Strictly read-only scanner. Never mutates weights, masks, or hooks."""
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        mod = get_module(self.active_model, layer)
+        dev = get_model_device(self.active_model)
+        inp_act: List[torch.Tensor] = []
+        out_act: List[torch.Tensor] = []
+
+        def _pre(_m: nn.Module, inp: Any) -> None:
+            inp_act.append(inp[0].detach().cpu().float())
+
+        def _post(_m: nn.Module, _inp: Any, out: Any) -> None:
+            t = out[0] if isinstance(out, tuple) else out
+            out_act.append(t.detach().cpu().float())
+
+        h1 = mod.register_forward_pre_hook(_pre)
+        h2 = mod.register_forward_hook(_post)
+        try:
+            with torch.no_grad():
+                if self.meta["task"] in ("binary_classification", "multiclass_classification"):
+                    self.active_model(self.meta["eval_inputs"].to(dev))
+                elif self.meta["task"] == "causal_lm":
+                    text = prompt or self.meta["default_prompt"]
+                    ids = self.tokenizer(text, return_tensors="pt")["input_ids"].to(dev)
+                    self.active_model(ids)
+        finally:
+            h1.remove()
+            h2.remove()
+
+        x = inp_act[0].reshape(-1, inp_act[0].shape[-1])
+        y = out_act[0].reshape(-1, out_act[0].shape[-1])
+        w = get_canonical_weight(mod).detach().cpu().float()
+        mask = self.soft_masks.get(layer)
+
+        if method == "wanda":
+            x_norm = x.norm(dim=0)  # (in_features,)
+            scores = (w.abs() * x_norm.unsqueeze(0)).sum(dim=1)  # (out_features,)
+        elif method == "activation_freq":
+            scores = y.abs().mean(dim=0)  # lower = closer to dead/dormant
+        else:
+            raise ValueError(f"Unknown suggestion method: '{method}'.")
+
+        k = min(top_k, scores.numel())
+        ranked = torch.argsort(scores, descending=False)[:k].tolist()
+        candidates = []
+        for idx in ranked:
+            is_soft = bool(mask is not None and mask[idx].item() == 0.0)
+            is_hard = bool(w[idx].abs().sum().item() <= 1e-8)
+            candidates.append(
+                {
+                    "neuron_index": idx,
+                    "orig_index": self.orig_out_map[layer][idx],
+                    "importance_score": round(float(scores[idx].item()), 6),
+                    "current_status": (
+                        "soft_mute" if is_soft else ("hard_zero" if is_hard else "active")
+                    ),
+                }
+            )
+        return {
+            "layer": layer,
+            "method": method,
+            "read_only": True,
+            "note": "Review candidates and apply manually via POST /surgery/dormancy only if desired.",
+            "candidates": candidates,
+        }
+
+    # -------------------- Branches & Presets --------------------
+
+    def _compute_post_slice_baseline(self) -> nn.Module:
+        model = copy.deepcopy(self.base_model).to("cpu").eval()
+        for sl in self.slices:
+            _apply_physical_slice_pair(model, sl["layer"], sl["next_layer"], sl["keep"])
+        return model
+
+    def _extract_deltas(self) -> Dict[str, torch.Tensor]:
+        if self.arch_source is not None:
+            return {
+                name: param.detach().cpu().float().clone()
+                for name, param in self.active_model.named_parameters()
+            }
+        ref = self._compute_post_slice_baseline()
+        ref_params = dict(ref.named_parameters())
+        deltas: Dict[str, torch.Tensor] = {}
+        for name, param in self.active_model.named_parameters():
+            if name not in ref_params:
+                deltas[name] = param.detach().cpu().float().clone()
+                continue
+            p_cpu = param.detach().cpu().float()
+            r_cpu = ref_params[name].detach().cpu().float()
+            if p_cpu.shape != r_cpu.shape:
+                deltas[name] = p_cpu.clone()
+            elif not torch.allclose(p_cpu, r_cpu, atol=1e-7, rtol=0.0):
+                deltas[name] = p_cpu - r_cpu
+        return deltas
+
+    # -------------------- Phase 2: Hook-Based Concept Steering Vectors --------------------
+
+    def list_steering_vectors(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "layer": layer,
+                "label": str(entry.get("label", "concept")),
+                "alpha": float(entry["alpha"]),
+                "dim": int(entry["vector"].numel()),
+                "norm": round(float(entry["vector"].float().norm().item()), 6),
+            }
+            for layer, entry in sorted(self.steering_vectors.items())
+        ]
+
+    def set_steering_vector(
+        self,
+        layer: str,
+        vector: List[float],
+        alpha: float = 1.0,
+        label: str = "concept",
+        normalize: bool = True,
+    ) -> Dict[str, Any]:
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        mod = get_module(self.active_model, layer)
+        _, out_d = get_layer_dims(mod)
+        if not vector or len(vector) != out_d:
+            raise ValueError(
+                f"Steering vector length ({len(vector)}) must match layer '{layer}' out_features ({out_d})."
+            )
+        vec = torch.tensor(vector, dtype=torch.float32)
+        if not torch.isfinite(vec).all():
+            raise ValueError("Steering vector must contain only finite numbers.")
+        if not np.isfinite(float(alpha)):
+            raise ValueError("Steering alpha must be finite.")
+        if normalize:
+            norm = float(vec.norm().item())
+            if norm <= 1e-8:
+                raise ValueError("Cannot normalize a near-zero steering vector.")
+            vec = vec / norm
+        clean_label = str(label or "concept")
+        self.steering_vectors[layer] = {
+            "vector": vec.cpu().contiguous(),
+            "alpha": float(alpha),
+            "label": clean_label,
+        }
+        self._install_hooks()
+        compact_vec = [round(float(x), 6) for x in vec.tolist()]
+        self.script_lines.append(
+            f"session.set_steering_vector({layer!r}, {compact_vec!r}, alpha={float(alpha)!r}, label={clean_label!r}, normalize=False)"
+        )
+        return {
+            "status": "steering_set",
+            "layer": layer,
+            "label": clean_label,
+            "alpha": float(alpha),
+            "dim": int(vec.numel()),
+            "norm": round(float(vec.norm().item()), 6),
+            "active_steering": self.list_steering_vectors(),
+        }
+
+    def remove_steering_vector(self, layer: str) -> Dict[str, Any]:
+        if layer not in self.steering_vectors:
+            raise KeyError(f"No active steering vector on layer '{layer}'.")
+        self.steering_vectors.pop(layer, None)
+        self._install_hooks()
+        self.script_lines.append(f"session.remove_steering_vector({layer!r})")
+        return {
+            "status": "steering_removed",
+            "layer": layer,
+            "active_steering": self.list_steering_vectors(),
+        }
+
+    def clear_steering_vectors(self) -> Dict[str, Any]:
+        count = len(self.steering_vectors)
+        self.steering_vectors.clear()
+        self._install_hooks()
+        if count > 0:
+            self.script_lines.append("session.clear_steering_vectors()")
+        return {
+            "cleared": count,
+            "active_steering": [],
+        }
+
+    # -------------------- Phase 3: Per-Layer Mixed Precision --------------------
+
+    def set_layer_precision(self, layer: str, precision: str) -> Dict[str, Any]:
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        prec = precision.upper()
+        if prec not in PRECISION_BITS:
+            raise ValueError("precision must be FP32, BF16, INT8, or INT4.")
+
+        mod = get_module(self.active_model, layer)
+        if layer not in self._fp32_weight_backups:
+            self._fp32_weight_backups[layer] = get_canonical_weight(mod).detach().cpu().float().clone()
+
+        orig_w = self._fp32_weight_backups[layer]
+        q_w, metrics = quantize_weight_sim(orig_w, prec)
+        _set_canonical_weight_tensor(mod, q_w)
+
+        if prec == "FP32":
+            self.precision_map.pop(layer, None)
+            self._fp32_weight_backups.pop(layer, None)
+        else:
+            self.precision_map[layer] = prec
+
+        self.script_lines.append(f"session.set_layer_precision({layer!r}, {prec!r})")
+        return {
+            "status": "precision_updated",
+            "layer": layer,
+            "precision": prec,
+            "metrics": metrics,
+            "precision_map": dict(self.precision_map),
+        }
+
+    def clear_precision(self) -> Dict[str, Any]:
+        count = len(self.precision_map)
+        for layer, orig_w in list(self._fp32_weight_backups.items()):
+            if layer in self.layer_names:
+                mod = get_module(self.active_model, layer)
+                if get_canonical_weight(mod).shape == orig_w.shape:
+                    _set_canonical_weight_tensor(mod, orig_w)
+        self.precision_map.clear()
+        self._fp32_weight_backups.clear()
+        if count > 0:
+            self.script_lines.append("session.clear_precision()")
+        return {"cleared": count, "precision_map": {}}
+
+    def commit_branch(self, branch_name: str, message: str = "") -> Dict[str, Any]:
+        validate_name(branch_name, "branch_name")
+        actual_parent = None if branch_name == "main" and self.current_branch == "main" else self.current_branch
+        meta = {
+            "model_id": self.model_id,
+            "model_key": self.model_key,
+            "slices": self.slices,
+            "extra_connections": self.extra_connections,
+            "dormancy_meta": self.dormancy_meta,
+            "edge_soft_mutes": self.edge_soft_mutes,
+            "orig_out_map": self.orig_out_map,
+            "orig_in_map": self.orig_in_map,
+            "arch_source": self.arch_source,
+            "precision_map": dict(self.precision_map),
+            "steering_vectors": {
+                layer: {
+                    "vector": entry["vector"].detach().cpu().float().tolist(),
+                    "alpha": float(entry["alpha"]),
+                    "label": str(entry.get("label", "concept")),
+                }
+                for layer, entry in self.steering_vectors.items()
+            },
+        }
+        res = self.store.save_branch(
+            model_id=self.model_id,
+            branch_name=branch_name,
+            parent=actual_parent,
+            message=message,
+            meta=meta,
+            deltas=self._extract_deltas(),
+            masks=self.soft_masks,
+            extra_conn_weights=self.extra_conn_weights,
+            script_lines=self.script_lines,
+        )
+        self.current_branch = branch_name
+        return {
+            "status": "committed",
+            "branch": branch_name,
+            "parent": actual_parent,
+            "message": message,
+            "delta_tensor_count": len(res["delta_tensor_keys"]),
+            "mask_tensor_count": len(res["mask_tensor_keys"]),
+            "extra_connections_count": len(self.extra_connections),
+            "slices_count": len(self.slices),
+            "steering_count": len(self.steering_vectors),
+        }
+
+    def checkout_branch(self, branch_name: str) -> Dict[str, Any]:
+        meta, deltas, masks, extra_weights, script_lines = self.store.load_branch(
+            self.model_id, branch_name
+        )
+        self._clear_hooks()
+        arch_src = meta.get("arch_source")
+        if arch_src:
+            from app.engine.architect import instantiate_model_from_source
+            rebuilt = instantiate_model_from_source(arch_src).to("cpu").eval()
+        else:
+            rebuilt = copy.deepcopy(self.base_model).to("cpu").eval()
+        self.arch_source = arch_src
+        self.layer_names = self._discover_layers(rebuilt)
+        self.paired_next = self._infer_paired_layers_for(rebuilt)
+        self.slices = copy.deepcopy(meta.get("slices", []))
+        for sl in self.slices:
+            _apply_physical_slice_pair(rebuilt, sl["layer"], sl["next_layer"], sl["keep"])
+
+        params = dict(rebuilt.named_parameters())
+        for name, delta in deltas.items():
+            if name in params and params[name].shape == delta.shape:
+                if arch_src:
+                    params[name].data.copy_(delta.to(dtype=params[name].dtype))
+                else:
+                    params[name].data.add_(delta.to(dtype=params[name].dtype))
+
+        self.active_model = rebuilt.to(self.device).eval()
+        self.soft_masks = {k: v.to(torch.float32).cpu() for k, v in masks.items()}
+        self.extra_connections = copy.deepcopy(meta.get("extra_connections", []))
+        self.extra_conn_weights = {
+            k: v.to(torch.float32).cpu() for k, v in extra_weights.items()
+        }
+        self.dormancy_meta = copy.deepcopy(meta.get("dormancy_meta", {}))
+        self.edge_soft_mutes = copy.deepcopy(meta.get("edge_soft_mutes", {}))
+        if "orig_out_map" in meta and "orig_in_map" in meta:
+            self.orig_out_map = copy.deepcopy(meta["orig_out_map"])
+            self.orig_in_map = copy.deepcopy(meta["orig_in_map"])
+        else:
+            self._reset_index_maps()
+
+        raw_steering = meta.get("steering_vectors", {})
+        self.steering_vectors = {}
+        for layer, entry in raw_steering.items():
+            if layer in self.layer_names and isinstance(entry, dict) and "vector" in entry:
+                vec = torch.tensor(entry["vector"], dtype=torch.float32).cpu().contiguous()
+                _, out_d = get_layer_dims(get_module(self.active_model, layer))
+                if vec.numel() == out_d and torch.isfinite(vec).all():
+                    self.steering_vectors[layer] = {
+                        "vector": vec,
+                        "alpha": float(entry.get("alpha", 1.0)),
+                        "label": str(entry.get("label", "concept")),
+                    }
+
+        self.precision_map = dict(meta.get("precision_map", {}))
+        self._fp32_weight_backups.clear()
+        self.script_lines = list(script_lines) if script_lines else self._initial_script_lines()
+        self.current_branch = branch_name
+        self._install_hooks()
+        return {
+            "status": "checked_out",
+            "branch": branch_name,
+            "slices_count": len(self.slices),
+            "extra_connections_count": len(self.extra_connections),
+            "steering_count": len(self.steering_vectors),
+        }
+
+    def export_dormancy_state(self) -> Dict[str, Any]:
+        return {
+            "soft_muted": {
+                k: torch.where(v == 0.0)[0].tolist() for k, v in self.soft_masks.items()
+            },
+            "dormancy_meta": copy.deepcopy(self.dormancy_meta),
+        }
+
+    def apply_preset(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.soft_masks.clear()
+        self.dormancy_meta.clear()
+        soft_muted = payload.get("soft_muted", {})
+        applied = []
+        for layer, idxs in soft_muted.items():
+            if layer in self.layer_names and idxs:
+                self.apply_dormancy(layer, "soft_mute", idxs)
+                applied.append({"layer": layer, "muted_indices": idxs})
+        self._install_hooks()
+        return {"status": "preset_applied", "applied": applied}
+
+    # -------------------- Semantic Zoom Graph API --------------------
+
+    def get_graph(
+        self,
+        zoom: int = 0,
+        node: Optional[str] = None,
+        out_start: int = 0,
+        out_count: int = 16,
+        in_start: int = 0,
+        in_count: int = 16,
+    ) -> Dict[str, Any]:
+        if zoom == 0:
+            nodes, edges = [], []
+            for idx, name in enumerate(self.layer_names):
+                mod = get_module(self.active_model, name)
+                in_d, out_d = get_layer_dims(mod)
+                try:
+                    base_mod = get_module(self.base_model, name)
+                    _, base_out_d = get_layer_dims(base_mod)
+                except (AttributeError, KeyError, IndexError):
+                    base_out_d = out_d
+                w = get_canonical_weight(mod).cpu().float()
+                b = (
+                    mod.bias.detach().cpu().float()
+                    if getattr(mod, "bias", None) is not None
+                    else None
+                )
+                param_count = w.numel() + (b.numel() if b is not None else 0)
+                sparsity = float((w.abs() <= 1e-8).float().mean().item())
+                mask = self.soft_masks.get(name)
+                hard_mask = w.abs().sum(dim=1) <= 1e-8
+                soft_mask_bool = (
+                    (mask == 0.0) if mask is not None else torch.zeros(out_d, dtype=torch.bool)
+                )
+                soft_muted = int(soft_mask_bool.sum().item())
+                hard_zeroed = int(hard_mask.sum().item())
+                active_neurons = int((~(hard_mask | soft_mask_bool)).sum().item())
+
+                nodes.append(
+                    {
+                        "id": name,
+                        "type": mod.__class__.__name__,
+                        "in_features": in_d,
+                        "out_features": out_d,
+                        "base_out_features": base_out_d,
+                        "is_sliced": out_d != base_out_d,
+                        "param_count": param_count,
+                        "sparsity": round(sparsity, 4),
+                        "soft_muted_neurons": soft_muted,
+                        "hard_zero_neurons": hard_zeroed,
+                        "soft_muted_edges": len(self.edge_soft_mutes.get(name, {})),
+                        "active_neurons": active_neurons,
+                        "paired_next_layer": self.paired_next.get(name),
+                        "precision": self.precision_map.get(name, "FP32"),
+                    }
+                )
+                if idx > 0:
+                    edges.append(
+                        {"source": self.layer_names[idx - 1], "target": name, "kind": "base"}
+                    )
+            for conn in self.extra_connections:
+                edges.append(
+                    {
+                        "id": conn["id"],
+                        "source": conn["source_layer"],
+                        "target": conn["target_layer"],
+                        "kind": f"extra_{conn['mode']}",
+                        "alpha": conn["alpha"],
+                    }
+                )
+            return {
+                "zoom": 0,
+                "model_id": self.model_id,
+                "model_key": self.model_key,
+                "arch_family": self.meta.get("arch_family"),
+                "branch": self.current_branch,
+                "total_params": sum(p.numel() for p in self.active_model.parameters()),
+                "base_total_params": sum(p.numel() for p in self.base_model.parameters()),
+                "extra_connections": self.extra_connections,
+                "steering_vectors": self.list_steering_vectors(),
+                "nodes": nodes,
+                "edges": edges,
+            }
+
+        if not node or node not in self.layer_names:
+            raise ValueError(f"Zoom {zoom} requires a valid `node` layer name.")
+
+        mod = get_module(self.active_model, node)
+        w = get_canonical_weight(mod).detach().cpu().float()
+        b = (
+            mod.bias.detach().cpu().float()
+            if getattr(mod, "bias", None) is not None
+            else None
+        )
+        out_d, in_d = w.shape
+        mask = self.soft_masks.get(node)
+        edge_mutes = self.edge_soft_mutes.get(node, {})
+
+        if zoom == 1:
+            max_side = 64
+            row_step = max(1, (out_d + max_side - 1) // max_side)
+            col_step = max(1, (in_d + max_side - 1) // max_side)
+            arr = w.numpy()
+            heatmap = [
+                [
+                    round(float(np.mean(arr[r : r + row_step, c : c + col_step])), 5)
+                    for c in range(0, in_d, col_step)
+                ]
+                for r in range(0, out_d, row_step)
+            ]
+            return {
+                "zoom": 1,
+                "node": node,
+                "shape": [out_d, in_d],
+                "tile_stride": [row_step, col_step],
+                "heatmap": heatmap,
+                "stats": {
+                    "min": round(float(w.min().item()), 5),
+                    "max": round(float(w.max().item()), 5),
+                    "mean": round(float(w.mean().item()), 5),
+                    "std": round(float(w.std().item()), 5) if w.numel() > 1 else 0.0,
+                    "l2_norm": round(float(w.norm().item()), 5),
+                    "sparsity": round(float((w.abs() <= 1e-8).float().mean().item()), 4),
+                },
+                "bias_summary": (
+                    {
+                        "min": round(float(b.min().item()), 5),
+                        "max": round(float(b.max().item()), 5),
+                        "mean": round(float(b.mean().item()), 5),
+                    }
+                    if b is not None
+                    else None
+                ),
+                "dormancy": self.dormancy_meta.get(node, {"mode": "active", "muted_indices": []}),
+                "soft_muted_edges_count": len(edge_mutes),
+                "activation_histogram": self._last_act_hist.get(node),
+            }
+
+        if zoom == 2:
+            o_end = min(out_d, out_start + max(1, min(out_count, 64)))
+            i_end = min(in_d, in_start + max(1, min(in_count, 64)))
+            neurons, edges = [], []
+            for o in range(out_start, o_end):
+                is_soft = bool(mask is not None and mask[o].item() == 0.0)
+                is_hard = bool(w[o, :].abs().sum().item() <= 1e-8)
+                neurons.append(
+                    {
+                        "index": o,
+                        "orig_index": self.orig_out_map[node][o],
+                        "bias": round(float(b[o].item()), 6) if b is not None else None,
+                        "status": (
+                            "soft_mute"
+                            if is_soft
+                            else ("hard_zero" if is_hard else "active")
+                        ),
+                        "row_l2": round(float(w[o, :].norm().item()), 5),
+                    }
+                )
+                for i in range(in_start, i_end):
+                    val = float(w[o, i].item())
+                    edges.append(
+                        {
+                            "out_idx": o,
+                            "in_idx": i,
+                            "weight": round(val, 6),
+                            "is_zero": abs(val) <= 1e-8,
+                            "is_neuron_muted": is_soft,
+                            "is_edge_soft_muted": f"{o}:{i}" in edge_mutes,
+                        }
+                    )
+            return {
+                "zoom": 2,
+                "node": node,
+                "full_shape": [out_d, in_d],
+                "window": {
+                    "out_start": out_start,
+                    "out_end": o_end,
+                    "in_start": in_start,
+                    "in_end": i_end,
+                },
+                "neurons": neurons,
+                "edges": edges,
+            }
+
+        raise ValueError("zoom must be 0, 1, or 2.")
+
+
+class SessionRegistry:
+    def __init__(self, store: WorkspaceStore) -> None:
+        self.store = store
+        self.sessions: Dict[str, ModelSession] = {}
+
+    def load(
+        self,
+        model_key: str,
+        source_type: str = "builtin",
+        model_id: Optional[str] = None,
+        device: Optional[str] = None,
+        checkpoint_path: Optional[str] = None,
+        local_files_only: bool = False,
+    ) -> ModelSession:
+        cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", model_key).lstrip("_-")[:64] or "model"
+        resolved_id = model_id or cleaned
+        session = ModelSession(
+            model_id=resolved_id,
+            model_key=model_key,
+            source_type=source_type,
+            device=_auto_device(device),
+            store=self.store,
+            checkpoint_path=checkpoint_path,
+            local_files_only=local_files_only,
+        )
+        self.sessions[resolved_id] = session
+        return session
+
+    def get(self, model_id: str) -> ModelSession:
+        if model_id not in self.sessions:
+            raise KeyError(
+                f"Model '{model_id}' is not loaded. Call POST /models/load first."
+            )
+        return self.sessions[model_id]
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "model_id": s.model_id,
+                "model_key": s.model_key,
+                "task": s.meta.get("task"),
+                "arch_family": s.meta.get("arch_family"),
+                "device": str(get_model_device(s.active_model)),
+                "branch": s.current_branch,
+                "total_params": sum(p.numel() for p in s.active_model.parameters()),
+            }
+            for s in self.sessions.values()
+        ]

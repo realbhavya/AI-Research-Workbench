@@ -1,0 +1,250 @@
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+# -------------------- Models --------------------
+
+class LoadModelRequest(BaseModel):
+    model_key: str = "xor_mlp"  # "xor_mlp", "mod_add_mlp", "gpt2", or local/HF repo ID
+    source_type: Literal["builtin", "huggingface", "safetensors_overlay"] = "builtin"
+    checkpoint_path: Optional[str] = None   # Required for source_type="safetensors_overlay"
+    local_files_only: bool = False
+    model_id: Optional[str] = None
+    device: Optional[str] = None            # "cpu", "cuda", "mps", or None (auto)
+
+
+# -------------------- Surgery --------------------
+
+class WeightEditRequest(BaseModel):
+    layer: str
+    param: Literal["weight", "bias"]
+    index: List[int]                        # Canonical: [out_idx, in_idx] or [out_idx]
+    value: float
+    run_eval: bool = False                  # True = return immediate diff impact report
+
+
+class EdgeSurgeryRequest(BaseModel):
+    layer: str
+    out_idx: int
+    in_idx: int
+    mode: Literal["soft_mute", "hard_zero", "restore"]
+    run_eval: bool = False
+
+
+class AddSkipConnectionRequest(BaseModel):
+    connection_id: Optional[str] = None
+    source_layer: str
+    target_layer: str
+    mode: Literal["direct", "projected"] = "direct"
+    # Function-preserving defaults: alpha=0.0 for "direct", zero-init matrix for "projected"
+    alpha: float = 0.0
+    run_eval: bool = False
+
+
+class RemoveSkipConnectionRequest(BaseModel):
+    connection_id: str
+    run_eval: bool = False
+
+
+class DormancyRequest(BaseModel):
+    layer: str
+    mode: Literal["active", "soft_mute", "hard_zero", "physical_slice"]
+    indices: List[int] = Field(default_factory=list)
+    selector: Optional[str] = None          # Optional range syntax, e.g. "0, 2, 4-6"
+    solo: bool = False                      # True = keep ONLY selected indices
+    next_layer: Optional[str] = None        # Optional downstream pair for physical_slice
+    run_eval: bool = False
+
+
+class DormancySuggestRequest(BaseModel):
+    layer: str
+    method: Literal["activation_freq", "wanda"] = "wanda"
+    top_k: int = Field(5, ge=1, le=256)
+    prompt: Optional[str] = None            # Used for causal LM calibration
+
+
+# -------------------- Branches, Presets, Eval --------------------
+
+class PresetCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+
+
+class CommitBranchRequest(BaseModel):
+    name: str
+    message: str = ""
+
+
+class CheckoutBranchRequest(BaseModel):
+    name: str
+
+
+class EvalRequest(BaseModel):
+    prompt: Optional[str] = None
+    max_new_tokens: int = 12
+    seed: int = 42
+
+
+# -------------------- Arbitrary N-Model Graph --------------------
+
+class GraphNodeSchema(BaseModel):
+    id: str
+    kind: Literal["model", "input", "output", "aggregator"]
+    model_id: Optional[str] = None
+    agg_mode: Literal["concat", "mean", "weighted_sum", "passthrough"] = "passthrough"
+    weights: Optional[List[float]] = None
+    group: Optional[str] = None             # Macro-Group label for UI collapsing
+
+
+class GraphEdgeSchema(BaseModel):
+    id: str
+    source: str
+    target: str
+    source_port: str = "out"
+    target_port: str = "in"
+    is_feedback: bool = False               # Intentional bounded loop edge
+
+
+class CreateGraphRequest(BaseModel):
+    graph_id: str
+    nodes: List[GraphNodeSchema]
+    edges: List[GraphEdgeSchema]
+    max_loop_iters: int = Field(1, ge=1, le=32)
+    max_gpu_models: int = Field(1, ge=1, le=32)
+
+
+class GraphRunRequest(BaseModel):
+    # Map input_node_id -> string, nested float list (tensor), or dict {"tensor": [...]}
+    inputs: Dict[str, Any]
+    edited_model_ids: Optional[List[str]] = None
+    max_new_tokens: int = 12
+    seed: int = 42
+
+
+class GraphEvalRequest(BaseModel):
+    inputs: Dict[str, Any]
+    max_new_tokens: int = 12
+    seed: int = 42
+
+
+class GraphSnapshotRequest(BaseModel):
+    snapshot_name: str
+    message: str = ""
+
+
+# -------------------- Phase 2: Tracer, Patching, Steering, SAE, Circuit --------------------
+
+class TraceRequest(BaseModel):
+    prompt: Optional[str] = None
+    layer: Optional[str] = None
+    top_k: int = Field(8, ge=1, le=32)
+    max_neurons: int = Field(64, ge=4, le=128)
+
+
+class ActivationPatchRequest(BaseModel):
+    layer: Optional[str] = None
+    clean_prompt: Optional[str] = None
+    corrupted_prompt: Optional[str] = None
+    clean_sample_idx: Optional[int] = None
+    corrupted_sample_idx: Optional[int] = None
+    target_idx: Optional[int] = None
+    neuron_indices: Optional[List[int]] = None
+    sweep_all_layers: bool = True
+    max_neurons: int = Field(32, ge=1, le=64)
+
+
+class ContrastiveScanRequest(BaseModel):
+    layer: str
+    target_prompts: Optional[List[str]] = None
+    retain_prompts: Optional[List[str]] = None
+    target_sample_indices: Optional[List[int]] = None
+    retain_sample_indices: Optional[List[int]] = None
+    top_k: int = Field(10, ge=1, le=64)
+
+
+class SteeringVectorRequest(BaseModel):
+    layer: str
+    vector: List[float]
+    alpha: float = 1.0
+    label: str = "concept"
+    normalize: bool = True
+    run_eval: bool = False
+
+
+class RemoveSteeringRequest(BaseModel):
+    layer: str
+    run_eval: bool = False
+
+
+class SAEDecomposeRequest(BaseModel):
+    layer: str
+    prompt: Optional[str] = None
+    latent_mult: int = Field(2, ge=1, le=8)
+    l1_coef: float = Field(0.01, ge=0.0, le=1.0)
+    steps: int = Field(120, ge=20, le=400)
+    top_k_features: int = Field(12, ge=1, le=32)
+
+
+class CircuitDiscoverRequest(BaseModel):
+    prompt: Optional[str] = None
+    target_idx: Optional[int] = None
+    keep_fraction: float = Field(0.35, ge=0.05, le=1.0)
+    min_edges_per_layer: int = Field(2, ge=1, le=16)
+    max_display_edges: int = Field(180, ge=10, le=500)
+
+
+class CompareModelsRequest(BaseModel):
+    model_id_a: str
+    model_id_b: str
+    prompt: Optional[str] = None
+
+
+class TraceReportRequest(BaseModel):
+    title: Optional[str] = None
+    prompt: Optional[str] = None
+    include_trace: bool = True
+    include_patch: bool = False
+    save_to_store: bool = True
+
+
+# -------------------- Phase 3: Synced Code Editor, Precision, Bench & Export --------------------
+
+class ArchValidateRequest(BaseModel):
+    code: str
+    transfer_policy: Literal["net2net", "slice", "zero_pad"] = "net2net"
+    init_new: Literal["zero_init", "identity_if_square", "keep_init"] = "zero_init"
+    timeout_s: float = Field(10.0, ge=1.0, le=30.0)
+
+
+class ArchApplyRequest(BaseModel):
+    code: str
+    transfer_policy: Literal["net2net", "slice", "zero_pad"] = "net2net"
+    init_new: Literal["zero_init", "identity_if_square", "keep_init"] = "zero_init"
+    timeout_s: float = Field(12.0, ge=1.0, le=30.0)
+    run_eval: bool = False
+
+
+class ArchRevertRequest(BaseModel):
+    to_base: bool = False
+    run_eval: bool = False
+
+
+class ScriptRunRequest(BaseModel):
+    script: str
+    run_eval: bool = False
+
+
+class PrecisionRequest(BaseModel):
+    layer: str
+    precision: Literal["FP32", "BF16", "INT8", "INT4"]
+    run_eval: bool = False
+
+
+class CustomOpBenchmarkRequest(BaseModel):
+    layer: str
+    expr: str = "F.linear(x, w, b)"
+    iters: int = Field(80, ge=5, le=500)
+
+
+class ExportPackageRequest(BaseModel):
+    export_name: Optional[str] = None
