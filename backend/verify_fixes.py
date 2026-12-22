@@ -187,5 +187,12 @@ assert [c["alpha"] for c in replay.extra_connections] == [0.5], res
 post("/models/w/undo")
 assert [c["alpha"] for c in s.extra_connections] == [0.0]
 
+# -------- every node's output comes back with a run --------
+nodes = [{"id": "i", "kind": "input"}, {"id": "m", "kind": "model", "model_id": "w"}, {"id": "o", "kind": "output"}]
+edges = [{"id": "a", "source": "i", "target": "m"}, {"id": "b", "source": "m", "target": "o"}]
+post("/graphs", graph_id="nv", nodes=nodes, edges=edges)
+seen = post("/graphs/nv/run", inputs={"i": [1.0, 0.0]})["node_outputs"]
+assert set(seen) == {"i", "m", "o"} and seen["m"]["shape"] == [1, 1] and len(seen["i"]["values"]) == 2, seen
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

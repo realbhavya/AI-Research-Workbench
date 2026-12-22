@@ -25,6 +25,7 @@ import type {
   GraphRunResponse,
   LoadedModelSummary,
   ModelGraphDef,
+  NodeOutput,
 } from "../types";
 
 interface Props {
@@ -40,6 +41,13 @@ interface Props {
 }
 
 type XY = { x: number; y: number };
+
+function describeOutput(o: NodeOutput, count: number): string {
+  if (o.type === "text") return o.value ?? "";
+  const size = o.shape?.reduce((a, b) => a * b, 1) ?? 0;
+  const values = (o.values ?? []).slice(0, count).map((v) => v.toFixed(3)).join(", ");
+  return `[${o.shape?.join("×")}] ${values}${size > count ? ", …" : ""}`;
+}
 
 /** Where the add-node menu is, and what the new node should be wired to. */
 interface Menu {
@@ -125,6 +133,7 @@ const DagGraph: React.FC<{
   const drag = useRef<OnConnectStartParams | null>(null);
   const connected = useRef(false);
   const updating = useRef(false);
+  const [tip, setTip] = useState<{ text: string; x: number; y: number } | null>(null);
   const justOpened = useRef(false);
 
   const spot = (e: { clientX: number; clientY: number }) => {
@@ -207,6 +216,8 @@ const DagGraph: React.FC<{
           onMoved(Object.fromEntries(flowRef.current!.getNodes().map((n) => [n.id, n.position])))
         }
         onPaneClick={() => !justOpened.current && setMenu(null)}
+        onEdgeMouseEnter={(e, edge) => edge.data?.tip && setTip({ text: edge.data.tip, ...spot(e) })}
+        onEdgeMouseLeave={() => setTip(null)}
         onNodesDelete={(ns) => onRemove(ns.map((n) => n.id), [])}
         onEdgesDelete={(es) => onRemove([], es.map((e) => e.id))}
         onNodeDoubleClick={(_, node) => onOpen(node.id)}
@@ -214,6 +225,9 @@ const DagGraph: React.FC<{
         <Background color="var(--canvas-dot)" gap={22} size={1.25} />
         <Controls />
       </ReactFlow>
+      {tip && !menu && (
+        <div className="wire-tip" style={{ left: tip.x + 12, top: tip.y + 12 }}>{tip.text}</div>
+      )}
       {menu && (
         <div className="wire-pop add-menu" style={{ left: menu.screen.x, top: menu.screen.y }} role="menu">
           <strong>{menu.edgeId ? "Insert here" : "Add a node"}</strong>
@@ -460,6 +474,17 @@ export const MultiModelCanvas: React.FC<Props> = ({
     }
   };
 
+  // Old results would be misleading once the graph is different.
+  const shape = JSON.stringify(currentGraph);
+  useEffect(() => setLastRun(null), [shape]);
+
+  /** The server runs the saved graph, so unsaved edits would be silently left out. */
+  const unsaved = () => {
+    if (draft?.graph_id !== activeGraphId) return false;
+    notify("Save the draft first: runs use the saved graph.", true);
+    return true;
+  };
+
   const runCompat = async () => {
     if (!activeGraphId) return;
     try {
@@ -472,7 +497,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
   };
 
   const runGraphNow = async () => {
-    if (!activeGraphId) return;
+    if (!activeGraphId || unsaved()) return;
     const parsed = parseInputsSafe();
     if (!parsed) return;
     const dirtyList = dirtyIds
@@ -494,7 +519,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
   };
 
   const runCascadeEval = async () => {
-    if (!activeGraphId) return;
+    if (!activeGraphId || unsaved()) return;
     const parsed = parseInputsSafe();
     if (!parsed) return;
     try {
@@ -613,6 +638,11 @@ export const MultiModelCanvas: React.FC<Props> = ({
                 {n.kind === "aggregator" && <div className="mono dim">mode: {n.agg_mode}</div>}
                 {n.kind === "input" && <div className="dim">entry tensor</div>}
                 {n.kind === "output" && <div className="dim">graph output</div>}
+                {lastRun?.node_outputs[n.id] && (
+                  <div className="node-value mono" title={describeOutput(lastRun.node_outputs[n.id], 8)}>
+                    {describeOutput(lastRun.node_outputs[n.id], 2)}
+                  </div>
+                )}
                 {n.group && (
                   <div className="row-wrap">
                     <span className="badge purple">group: {n.group}</span>
@@ -630,7 +660,12 @@ export const MultiModelCanvas: React.FC<Props> = ({
       source: e.source,
       target: e.target,
       animated: Boolean(e.is_feedback),
-      data: { feedback: Boolean(e.is_feedback) },
+      data: {
+        feedback: Boolean(e.is_feedback),
+        tip: lastRun?.node_outputs[e.source]
+          ? `${e.source} → ${e.target}: ${describeOutput(lastRun.node_outputs[e.source], 8)}`
+          : `${e.source} → ${e.target} · run the graph to see values`,
+      },
       markerEnd: { type: MarkerType.ArrowClosed, color: e.is_feedback ? "var(--amber)" : "var(--edge-stroke)" },
       style: {
         stroke: e.is_feedback ? "var(--amber)" : "var(--edge-stroke)",
@@ -639,7 +674,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
       },
     }));
     return { nodes, edges };
-  }, [currentGraph, collapseGroups, layoutVersion]); // layoutVersion: Tidy up rewrote the saved positions
+  }, [currentGraph, collapseGroups, layoutVersion, lastRun]); // layoutVersion: Tidy up rewrote the saved positions
 
   return (
     <div className="center-stage canvas-transparent">

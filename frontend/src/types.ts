@@ -310,7 +310,15 @@ export interface ModelGraphDef {
   max_gpu_models: number;
 }
 
+export interface NodeOutput {
+  type: "tensor" | "text";
+  shape?: number[];
+  values?: number[];
+  value?: string;
+}
+
 export interface GraphRunResponse {
+  node_outputs: Record<string, NodeOutput>;
   graph_id: string;
   iterations: number;
   execution_order: string[];

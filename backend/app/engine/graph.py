@@ -151,6 +151,14 @@ def _serialize_value(val: Any) -> Any:
     return val
 
 
+def _preview_value(val: Any) -> Dict[str, Any]:
+    """Short form of a node's output, small enough to draw on the graph."""
+    if isinstance(val, torch.Tensor):
+        flat = val.detach().cpu().flatten()
+        return {"type": "tensor", "shape": list(val.shape), "values": flat[:8].tolist()}
+    return {"type": "text", "value": str(val)[:200]}
+
+
 def _hash_inputs(inputs: Dict[str, Any]) -> str:
     raw = json.dumps(inputs, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
@@ -399,6 +407,7 @@ class MultiModelExecutor:
             "execution_order": res["order"],
             "executed_nodes": res["executed"],
             "reused_cached_nodes": res["reused"],
+            "node_outputs": {nid: _preview_value(v) for nid, v in res["all_outputs"].items()},
             "outputs": final,
         }
 

@@ -1670,3 +1670,4 @@ aside.pane {
 }
 .edge-plus button:hover, .edge-plus button:focus-visible { opacity: 1; background: var(--accent); }
 .add-menu { width: 190px; max-height: 225px; overflow-y: auto; }
+.node-value { color: var(--green); max-width: 170px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
