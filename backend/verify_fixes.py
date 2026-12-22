@@ -171,5 +171,21 @@ ids = s.tokenizer(s.meta["default_prompt"], return_tensors="pt")["input_ids"]
 want = s.tokenizer.decode(s.active_model.generate(ids, max_new_tokens=12, do_sample=False, pad_token_id=s.tokenizer.pad_token_id)[0], skip_special_tokens=True)
 assert f"Output: {want}" in q.stdout, (want, q.stdout)
 
+# -------- re-adding a skip ID replaces the wire in one undo step --------
+s = load("w")
+wire = dict(source_layer="fc1", target_layer="fc3", mode="projected", connection_id="wire1")
+post("/models/w/surgery/skip/add", alpha=0.0, **wire)
+post("/models/w/surgery/skip/add", alpha=0.5, **wire)
+assert [c["alpha"] for c in s.extra_connections] == [0.5] and len(s.undo_stack) == 2
+# an invalid replacement leaves the old wire alone
+post("/models/w/surgery/skip/add", status=400, alpha=1.0, **{**wire, "mode": "direct"})
+assert [c["alpha"] for c in s.extra_connections] == [0.5]
+# the log replays on a fresh model
+replay = load("w2")
+res = post("/models/w2/script/run", script="\n".join(s.script_lines))
+assert [c["alpha"] for c in replay.extra_connections] == [0.5], res
+post("/models/w/undo")
+assert [c["alpha"] for c in s.extra_connections] == [0.0]
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

@@ -547,7 +547,8 @@ export default function App() {
     dst: string,
     sMode: SkipMode,
     alpha: number,
-    runEval: boolean
+    runEval: boolean,
+    cid?: string
   ) => {
     if (!activeModelId) return;
     try {
@@ -556,11 +557,12 @@ export default function App() {
         target_layer: dst,
         mode: sMode,
         alpha,
+        connection_id: cid,
         run_eval: runEval,
       });
       if (res.impact_diff) setEvalDiff(res.impact_diff);
       await refreshActiveModel(activeModelId);
-      notify(`Added ${sMode} skip ${src} → ${dst}.`);
+      notify(cid ? `Skip '${cid}' strength set to ${alpha}.` : `Added ${sMode} skip ${src} → ${dst}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     }
@@ -962,6 +964,8 @@ export default function App() {
             onRefresh={() => refreshActiveModel(activeModelId)}
             onJumpToCode={handleJumpToCode}
             onLoadDemo={handleLoadDemo}
+            onSetSkip={(src, dst, sMode, alpha, cid) => handleAddSkip(src, dst, sMode, alpha, true, cid)}
+            onRemoveSkip={(cid) => handleRemoveSkip(cid, true)}
             notify={notify}
           />
         ) : mode === "tracer" ? (

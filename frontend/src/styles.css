@@ -1645,3 +1645,19 @@ aside.pane {
 @media (max-width: 900px) {
   .code-split { grid-template-columns: minmax(0, 1fr); overflow: auto; }
 }
+
+/* wires: bigger handles, legal drop targets, edit box and hover text */
+.react-flow__handle { width: 10px; height: 10px; }
+.react-flow__handle:hover { background: var(--accent); }
+.react-flow__node.can-drop .react-flow__handle { background: var(--green); box-shadow: 0 0 0 4px var(--accent-glow); }
+.wire-wrap { position: relative; height: 100%; }
+.wire-pop, .wire-tip {
+  position: absolute;
+  z-index: 20;
+  background: var(--bg-panel-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-node);
+}
+.wire-pop { width: 236px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.wire-tip { max-width: 250px; padding: 6px 8px; font-size: 11px; pointer-events: none; }

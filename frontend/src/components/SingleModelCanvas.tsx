@@ -9,11 +9,13 @@ import ReactFlow, {
   type Edge,
   type Node,
   type NodeProps,
+  type OnConnectStartParams,
 } from "reactflow";
 import { api, type InferResponse } from "../api";
 import { useInteractiveGraph } from "./flowHooks";
 import type {
   SelectedCell,
+  SkipMode,
   Zoom0Response,
   Zoom1Response,
   Zoom2Response,
@@ -38,6 +40,8 @@ interface Props {
   onRefresh: () => void;
   onJumpToCode?: (layer: string) => void;
   onLoadDemo: () => void;
+  onSetSkip: (src: string, dst: string, mode: SkipMode, alpha: number, cid?: string) => void;
+  onRemoveSkip: (cid: string) => void;
   notify: (msg: string, isError?: boolean) => void;
 }
 
@@ -70,29 +74,146 @@ function layoutLayers(ids: string[]): { x: number; y: number }[] {
   });
 }
 
+interface SkipInfo {
+  id: string;
+  mode: SkipMode;
+  alpha: number;
+}
+
+/** Strength slider and delete button for one skip wire. Applies when you let go. */
+const SkipEditor: React.FC<{
+  skip: SkipInfo;
+  style: React.CSSProperties;
+  onSet: (alpha: number) => void;
+  onDelete: () => void;
+  onClose: () => void;
+}> = ({ skip, style, onSet, onDelete, onClose }) => {
+  const [value, setValue] = useState(String(skip.alpha));
+  const apply = () => {
+    const alpha = Number(value);
+    if (value.trim() !== "" && Number.isFinite(alpha) && alpha !== skip.alpha) onSet(alpha);
+  };
+  return (
+    <div className="wire-pop" style={style}>
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <strong>Skip wire ({skip.mode})</strong>
+        <button className="btn btn-sm" onClick={onClose} aria-label="Close">×</button>
+      </div>
+      <label className="dim" title="0 changes nothing; 1 adds the earlier layer's output at full strength">
+        Strength
+      </label>
+      <div className="row">
+        <input type="range" min={-2} max={2} step={0.05} value={Number(value) || 0} aria-label="Strength slider"
+          onChange={(e) => setValue(e.target.value)} onPointerUp={apply} onKeyUp={apply} />
+        <input className="input mono" style={{ width: 62 }} value={value} aria-label="Strength"
+          onChange={(e) => setValue(e.target.value)} onBlur={apply}
+          onKeyDown={(e) => e.key === "Enter" && apply()} />
+      </div>
+      <button className="btn btn-sm btn-warn" onClick={onDelete}>Delete wire</button>
+    </div>
+  );
+};
+
 const Graph: React.FC<{
   nodes: Node[];
   edges: Edge[];
+  outSizes: Record<string, number>;
   onSelect: (id: string) => void;
   onOpen: (id: string) => void;
-}> = ({ nodes, edges, onSelect, onOpen }) => {
+  onSetSkip: Props["onSetSkip"];
+  onRemoveSkip: Props["onRemoveSkip"];
+}> = ({ nodes, edges, outSizes, onSelect, onOpen, onSetSkip, onRemoveSkip }) => {
   const flow = useInteractiveGraph(nodes, edges);
+  const wrap = useRef<HTMLDivElement>(null);
+  const [dragFrom, setDragFrom] = useState<OnConnectStartParams | null>(null);
+  const [editing, setEditing] = useState<{ id?: string; source: string; target: string } | null>(null);
+  const [popAt, setPopAt] = useState({ x: 0, y: 0 });
+  const [tip, setTip] = useState<{ text: string; x: number; y: number } | null>(null);
+
+  const order = (id: string | null) => nodes.findIndex((n) => n.id === id);
+  // A skip wire only runs forwards, from an earlier layer to a later one.
+  const canDrop = (id: string) =>
+    dragFrom?.handleType === "target" ? order(id) < order(dragFrom.nodeId) : order(id) > order(dragFrom?.nodeId ?? null);
+
+  const at = (e: { clientX: number; clientY: number }, width: number) => {
+    const box = wrap.current!.getBoundingClientRect();
+    return {
+      x: Math.max(4, Math.min(e.clientX - box.left, box.width - width)),
+      y: Math.max(4, Math.min(e.clientY - box.top, box.height - 130)),
+    };
+  };
+
+  const edited =
+    editing &&
+    edges.find((e) =>
+      e.data?.skip && (editing.id ? e.id === editing.id : e.source === editing.source && e.target === editing.target)
+    );
+
   return (
-    <ReactFlow
-      {...flow}
-      nodeTypes={nodeTypes}
-      nodesConnectable={false}
-      deleteKeyCode={null}
-      fitView
-      fitViewOptions={{ maxZoom: 1.2 }}
-      minZoom={0.1}
-      onNodeClick={(_, node) => onSelect(node.id)}
-      onNodeDoubleClick={(_, node) => onOpen(node.id)}
-    >
-      <Background color="var(--canvas-dot)" gap={22} size={1.25} />
-      <Controls />
-      {nodes.length > 8 && <MiniMap pannable zoomable />}
-    </ReactFlow>
+    <div ref={wrap} className="wire-wrap">
+      <ReactFlow
+        {...flow}
+        nodes={
+          dragFrom
+            ? flow.nodes.map((n) =>
+                n.id === dragFrom.nodeId ? n : { ...n, className: canDrop(n.id) ? "can-drop" : "faded" }
+              )
+            : flow.nodes
+        }
+        nodeTypes={nodeTypes}
+        deleteKeyCode={["Delete", "Backspace"]}
+        fitView
+        fitViewOptions={{ maxZoom: 1.2 }}
+        minZoom={0.1}
+        isValidConnection={(c) => order(c.target) > order(c.source)}
+        onConnectStart={(_, params) => {
+          setEditing(null);
+          setDragFrom(params);
+        }}
+        onConnect={({ source, target }) => {
+          if (!source || !target) return;
+          setEditing({ source, target });
+          if (!edges.some((e) => e.data?.skip && e.source === source && e.target === target)) {
+            onSetSkip(source, target, outSizes[source] === outSizes[target] ? "direct" : "projected", 0);
+          }
+        }}
+        onConnectEnd={(e) => {
+          setDragFrom(null);
+          if ("clientX" in e) setPopAt(at(e, 240));
+        }}
+        onEdgeClick={(e, edge) => {
+          setTip(null);
+          setPopAt(at(e, 240));
+          setEditing(edge.data?.skip ? { id: edge.id, source: edge.source, target: edge.target } : null);
+        }}
+        onEdgeMouseEnter={(e, edge) => setTip({ text: edge.data?.tip ?? "", ...at(e, 260) })}
+        onEdgeMouseLeave={() => setTip(null)}
+        onEdgesDelete={(gone) => gone.forEach((e) => e.data?.skip && onRemoveSkip(e.id))}
+        onPaneClick={() => setEditing(null)}
+        onNodeClick={(_, node) => onSelect(node.id)}
+        onNodeDoubleClick={(_, node) => onOpen(node.id)}
+      >
+        <Background color="var(--canvas-dot)" gap={22} size={1.25} />
+        <Controls />
+        {nodes.length > 8 && <MiniMap pannable zoomable />}
+      </ReactFlow>
+      {tip && !editing && (
+        <div className="wire-tip" style={{ left: tip.x + 12, top: tip.y + 12 }}>{tip.text}</div>
+      )}
+      {edited && (
+        <SkipEditor
+          key={`${edited.id}:${edited.data.skip.alpha}`}
+          skip={edited.data.skip}
+          style={{ left: popAt.x, top: popAt.y }}
+          onSet={(alpha) => onSetSkip(edited.source, edited.target, edited.data.skip.mode, alpha, edited.id)}
+          onDelete={() => {
+            onRemoveSkip(edited.id);
+            setEditing(null);
+          }}
+          onClose={() => setEditing(null)}
+        />
+      )}
+    </div>
   );
 };
 
@@ -257,6 +378,8 @@ export const SingleModelCanvas: React.FC<Props> = ({
   onRefresh,
   onJumpToCode,
   onLoadDemo,
+  onSetSkip,
+  onRemoveSkip,
   notify,
 }) => {
   const [infer, setInfer] = useState<InferResponse | null>(null);
@@ -274,6 +397,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
       return {
         id: n.id,
         type: "wf",
+        deletable: false,
         position: positions[idx],
         data: {
           label: (
@@ -340,8 +464,20 @@ export const SingleModelCanvas: React.FC<Props> = ({
         : isActiveEdge
         ? "var(--edge-active)"
         : "var(--edge-stroke)";
+      const size = zoom0.nodes.find((n) => n.id === e.source)?.out_features ?? 0;
+      const seen = infer?.layers[e.source];
       return {
         id: e.id || `e_${i}_${e.source}_${e.target}`,
+        deletable: isExtra,
+        data: {
+          skip: isExtra ? { id: e.id, mode: e.kind.replace("extra_", "") as SkipMode, alpha: e.alpha ?? 0 } : undefined,
+          tip:
+            `${size.toLocaleString()} numbers from ${e.source} → ${e.target}` +
+            (seen
+              ? ` · average strength ${seen.mean_abs.toFixed(4)} · first: ${seen.values.slice(0, 4).join(", ")}`
+              : " · run an input to see values") +
+            (isExtra ? " · click to edit" : ""),
+        },
         type: isExtra ? "smoothstep" : "default",
         source: e.source,
         target: e.target,
@@ -443,6 +579,9 @@ export const SingleModelCanvas: React.FC<Props> = ({
                 nodes={rfData.nodes}
                 edges={rfData.edges}
                 onSelect={onSelectLayer}
+                outSizes={Object.fromEntries(zoom0.nodes.map((n) => [n.id, n.out_features]))}
+                onSetSkip={onSetSkip}
+                onRemoveSkip={onRemoveSkip}
                 onOpen={(id) => {
                   onSelectLayer(id);
                   onZoomChange(1);

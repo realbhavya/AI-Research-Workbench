@@ -636,6 +636,7 @@ class ModelSession:
         mode: str = "direct",
         alpha: float = 0.0,
         connection_id: Optional[str] = None,
+        replace: bool = False,
     ) -> Dict[str, Any]:
         if source_layer not in self.layer_names:
             raise KeyError(f"Source layer '{source_layer}' not found.")
@@ -657,7 +658,10 @@ class ModelSession:
         cid = connection_id or f"skip_{uuid.uuid4().hex[:6]}"
         validate_name(cid, "connection_id")
         if any(c["id"] == cid for c in self.extra_connections):
-            raise ValueError(f"Skip connection '{cid}' already exists.")
+            if not replace:
+                raise ValueError(f"Skip connection '{cid}' already exists.")
+            # everything is validated by now, so the old wire can't be lost
+            self.remove_skip_connection(cid)
 
         conn = {
             "id": cid,

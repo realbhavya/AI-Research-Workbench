@@ -253,6 +253,7 @@ def add_skip(model_id: str, req: AddSkipConnectionRequest):
                 mode=req.mode,
                 alpha=req.alpha,
                 connection_id=req.connection_id,
+                replace=True,
             )
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
