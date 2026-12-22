@@ -41,7 +41,17 @@ BLOCKED_CALL_NAMES = {
     "globals", "locals", "vars", "delattr",
 }
 
-ALLOWED_IMPORT_ROOTS = {"math", "typing", "functools", "collections", "torch", "numpy"}
+ALLOWED_IMPORT_ROOTS = {"math", "typing", "functools", "collections", "torch"}
+
+# Attribute names that lead from torch to the filesystem, processes or other modules.
+# ponytail: a denylist is a speed bump, not a sandbox. In-process Python cannot be confined;
+# real isolation needs an OS-level sandbox. The origin check in main.py keeps websites out.
+BLOCKED_ATTRS = BLOCKED_IMPORTS | {
+    "hub", "load", "save", "ops", "classes", "library", "jit", "package", "distributed",
+    "utils", "serialization", "open", "from_file", "tofile", "dump", "dumps", "memmap",
+    "np", "codecs", "linecache", "warnings", "onnx", "export", "compiler", "profiler",
+    "testing", "cpp",
+}
 
 _REAL_IMPORT = __import__
 
@@ -58,7 +68,7 @@ def _safe_import(
     root = name.split(".")[0]
     if root in BLOCKED_IMPORTS or root not in ALLOWED_IMPORT_ROOTS:
         raise ImportError(
-            f"Disallowed import '{name}'. Allowed: torch, math, typing, functools, collections, numpy."
+            f"Disallowed import '{name}'. Allowed: torch, math, typing, functools, collections."
         )
     return _REAL_IMPORT(name, globals, locals, fromlist, level)
 
@@ -109,47 +119,45 @@ def _check_ast_safety(code: str, allow_class_defs: bool = True) -> Tuple[Optiona
         })
         return None, diagnostics
 
+    def _flag(node: ast.AST, message: str) -> None:
+        diagnostics.append({
+            "line": int(getattr(node, "lineno", 1)),
+            "col": int(getattr(node, "col_offset", 0)) + 1,
+            "severity": "error",
+            "kind": "security",
+            "message": message,
+        })
+
+    def _bad_path(dotted: str) -> bool:
+        return any(part.startswith("_") or part in BLOCKED_ATTRS for part in dotted.split(".")[1:])
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root in BLOCKED_IMPORTS or root not in {"math", "typing", "functools", "collections", "torch", "numpy"}:
-                    diagnostics.append({
-                        "line": int(getattr(node, "lineno", 1)),
-                        "col": int(getattr(node, "col_offset", 0)) + 1,
-                        "severity": "error",
-                        "kind": "security",
-                        "message": f"Disallowed import '{alias.name}'. Allowed: torch, math, typing, functools, collections, numpy.",
-                    })
+                if alias.name.split(".")[0] not in ALLOWED_IMPORT_ROOTS or _bad_path(alias.name):
+                    _flag(node, f"Disallowed import '{alias.name}'. Allowed: torch, math, typing, functools, collections.")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            root = mod.split(".")[0]
-            if root in BLOCKED_IMPORTS or root not in {"math", "typing", "functools", "collections", "torch", "numpy"}:
-                diagnostics.append({
-                    "line": int(getattr(node, "lineno", 1)),
-                    "col": int(getattr(node, "col_offset", 0)) + 1,
-                    "severity": "error",
-                    "kind": "security",
-                    "message": f"Disallowed import from '{mod}'.",
-                })
+            if (
+                mod.split(".")[0] not in ALLOWED_IMPORT_ROOTS
+                or _bad_path(mod)
+                or any(a.name == "*" or a.name.startswith("_") or a.name in BLOCKED_ATTRS for a in node.names)
+            ):
+                _flag(node, f"Disallowed import from '{mod}'.")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALL_NAMES:
-                diagnostics.append({
-                    "line": int(getattr(node, "lineno", 1)),
-                    "col": int(getattr(node, "col_offset", 0)) + 1,
-                    "severity": "error",
-                    "kind": "security",
-                    "message": f"Disallowed call '{node.func.id}()'.",
-                })
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
-            if node.attr not in {"__init__", "__repr__", "__call__"}:
-                diagnostics.append({
-                    "line": int(getattr(node, "lineno", 1)),
-                    "col": int(getattr(node, "col_offset", 0)) + 1,
-                    "severity": "error",
-                    "kind": "security",
-                    "message": f"Disallowed dunder attribute '{node.attr}'.",
-                })
+                _flag(node, f"Disallowed call '{node.func.id}()'.")
+        elif isinstance(node, ast.Name) and node.id.startswith("__") and node.id != "__name__":
+            _flag(node, f"Disallowed name '{node.id}'.")
+        elif isinstance(node, ast.Match):
+            # match patterns read attributes without an Attribute node
+            _flag(node, "'match' statements are not allowed.")
+        elif isinstance(node, ast.Attribute):
+            own = allow_class_defs and isinstance(node.value, ast.Name) and node.value.id == "self"
+            if node.attr in ("__init__", "__repr__", "__call__"):
+                pass
+            elif node.attr.startswith("__") or (not own and (node.attr.startswith("_") or node.attr in BLOCKED_ATTRS)):
+                _flag(node, f"Disallowed attribute '{node.attr}'.")
         if not allow_class_defs and isinstance(node, (ast.ClassDef, ast.FunctionDef)):
             diagnostics.append({
                 "line": int(getattr(node, "lineno", 1)),
@@ -450,7 +458,7 @@ _DRY_RUN_WORKER = "\n".join([
     "import torch",
     "import torch.nn as nn",
     "import torch.nn.functional as F",
-    "ALLOWED_IMPORT_ROOTS = {'math', 'typing', 'functools', 'collections', 'torch', 'numpy'}",
+    "ALLOWED_IMPORT_ROOTS = {'math', 'typing', 'functools', 'collections', 'torch'}",
     "_REAL_IMPORT = __import__",
     "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):",
     "    if level != 0:",
@@ -1282,11 +1290,7 @@ def export_standalone_package(
     pkg_dir = exports_root / safe_name
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
-    arch_info = get_architecture_code(session)
-    model_def_src = arch_info["code"]
-    class_name = arch_info["class_name"]
-    (pkg_dir / "model_def.py").write_text(model_def_src, encoding="utf-8")
-
+    is_lm = session.meta.get("task") == "causal_lm"
     state = {k: v.detach().cpu().contiguous().clone() for k, v in session.active_model.state_dict().items()}
     try:
         from safetensors.torch import save_file as st_save
@@ -1295,8 +1299,24 @@ def export_standalone_package(
     except Exception:
         weights_file = "weights.pt"
         torch.save(state, str(pkg_dir / weights_file))
+    files_written = [weights_file, "config.json", "infer.py", "README.md"]
 
     sample_x, dtype_str = _build_sample_input(session, batch=1)
+    if is_lm:
+        class_name = session.active_model.__class__.__name__
+        session.active_model.config.save_pretrained(pkg_dir / "hf")
+        session.tokenizer.save_pretrained(pkg_dir / "hf")
+        files_written += [f"hf/{f.name}" for f in sorted((pkg_dir / "hf").iterdir())]
+    else:
+        arch_info = get_architecture_code(session)
+        class_name = arch_info["class_name"]
+        (pkg_dir / "model_def.py").write_text(arch_info["code"], encoding="utf-8")
+        files_written.append("model_def.py")
+
+    if session.extra_conn_weights:
+        torch.save({k: v.cpu() for k, v in session.extra_conn_weights.items()}, pkg_dir / "skips.pt")
+        files_written.append("skips.pt")
+
     config = {
         "model_id": session.model_id,
         "model_key": session.model_key,
@@ -1305,9 +1325,10 @@ def export_standalone_package(
         "weights_file": weights_file,
         "task": session.meta.get("task"),
         "arch_family": session.meta.get("arch_family"),
-        "editable_full_module": arch_info["editable_full_module"],
+        "editable_full_module": not is_lm,
         "input_shape": list(sample_x.shape),
         "input_dtype": dtype_str,
+        "default_prompt": session.meta.get("default_prompt"),
         "precision_map": dict(session.precision_map),
         "soft_masks": {k: torch.where(v == 0.0)[0].tolist() for k, v in session.soft_masks.items()},
         "steering_vectors": {
@@ -1323,17 +1344,26 @@ def export_standalone_package(
     }
     (pkg_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
+    if is_lm:
+        build = [
+            "from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer",
+            'hf_config = AutoConfig.from_pretrained(HERE / "hf")',
+            'model = AutoModelForCausalLM.from_config(hf_config, attn_implementation="eager")',
+        ]
+    else:
+        build = [f"from model_def import {class_name}", f"model = {class_name}()"]
+
     infer_lines = [
-        f'"""Standalone zero-dependency inference script for {safe_name!r}."""',
+        f'"""Standalone inference script for {safe_name!r}."""',
         "import json",
         "from pathlib import Path",
         "import torch",
-        f"from model_def import {class_name}",
+        "import torch.nn.functional as F",
         "",
         "HERE = Path(__file__).resolve().parent",
         'cfg = json.loads((HERE / "config.json").read_text(encoding="utf-8"))',
+        *build,
         "",
-        f"model = {class_name}()",
         'weights_path = HERE / cfg["weights_file"]',
         'if cfg["weights_file"].endswith(".safetensors"):',
         "    from safetensors.torch import load_file",
@@ -1341,52 +1371,89 @@ def export_standalone_package(
         "else:",
         '    state = torch.load(str(weights_path), map_location="cpu")',
         "",
+        "# Physically sliced layers are smaller than a freshly built model: resize them first.",
+        "for name, mod in model.named_modules():",
+        '    weight = state.get(f"{name}.weight")',
+        '    if weight is None or not hasattr(mod, "weight") or mod.weight.shape == weight.shape:',
+        "        continue",
+        "    mod.weight = torch.nn.Parameter(torch.empty_like(weight))",
+        '    if getattr(mod, "bias", None) is not None:',
+        '        mod.bias = torch.nn.Parameter(torch.empty_like(state[f"{name}.bias"]))',
+        '    if mod.__class__.__name__ == "Conv1D":',
+        "        mod.nf = weight.shape[1]",
+        "    else:",
+        "        mod.out_features, mod.in_features = weight.shape",
         "model.load_state_dict(state, strict=False)",
         "model.eval()",
         "",
+        "# Runtime edits, applied in the same order as the workbench: skips, steering, mute.",
+        'conns = cfg.get("extra_connections", [])',
+        'skip_weights = torch.load(HERE / "skips.pt", map_location="cpu") if (HERE / "skips.pt").exists() else {}',
+        "skip_buf = {}",
+        "",
+        "def make_hook(layer):",
+        "    def hook(_m, _inp, out):",
+        "        t = out[0] if isinstance(out, tuple) else out",
+        "        for c in conns:",
+        '            if c["target_layer"] != layer or c["id"] not in skip_buf:',
+        "                continue",
+        '            src = skip_buf[c["id"]]',
+        "            if src.shape[:-1] != t.shape[:-1]:",
+        "                continue",
+        '            if c["mode"] == "direct" and src.shape[-1] == t.shape[-1]:',
+        '                t = t + c["alpha"] * src',
+        '            elif c["mode"] == "projected":',
+        '                w = skip_weights.get(c["id"])',
+        "                if w is not None and w.shape == (t.shape[-1], src.shape[-1]):",
+        '                    t = t + c["alpha"] * F.linear(src, w)',
+        '        steer = cfg.get("steering_vectors", {}).get(layer)',
+        '        if steer and len(steer["vector"]) == t.shape[-1]:',
+        '            t = t + steer["alpha"] * torch.tensor(steer["vector"])',
+        '        muted = [i for i in cfg.get("soft_masks", {}).get(layer, []) if i < t.shape[-1]]',
+        "        if muted:",
+        "            mask = torch.ones(t.shape[-1])",
+        "            mask[muted] = 0.0",
+        "            t = t * mask",
+        "        for c in conns:",
+        '            if c["source_layer"] == layer:',
+        '                skip_buf[c["id"]] = t',
+        "        return (t,) + out[1:] if isinstance(out, tuple) else t",
+        "    return hook",
+        "",
+        'involved = set(cfg.get("soft_masks", {})) | set(cfg.get("steering_vectors", {}))',
+        'involved |= {c[k] for c in conns for k in ("source_layer", "target_layer")}',
         "modules = dict(model.named_modules())",
-        'for layer, muted_idxs in cfg.get("soft_masks", {}).items():',
-        "    if layer in modules and muted_idxs:",
-        "        idxs = torch.tensor(muted_idxs, dtype=torch.long)",
-        "        def _make_mute(_idxs):",
-        "            def _h(_m, _inp, out):",
-        "                t = out[0] if isinstance(out, tuple) else out",
-        "                mask = torch.ones(t.shape[-1], device=t.device, dtype=t.dtype)",
-        "                valid = _idxs[_idxs < t.shape[-1]]",
-        "                mask[valid] = 0.0",
-        "                t = t * mask",
-        "                return (t,) + out[1:] if isinstance(out, tuple) else t",
-        "            return _h",
-        "        modules[layer].register_forward_hook(_make_mute(idxs))",
+        "for layer in involved & set(modules):",
+        "    modules[layer].register_forward_hook(make_hook(layer))",
         "",
-        'for layer, entry in cfg.get("steering_vectors", {}).items():',
-        "    if layer in modules:",
-        '        vec = torch.tensor(entry["vector"], dtype=torch.float32)',
-        '        alpha = float(entry["alpha"])',
-        "        def _make_steer(_vec, _alpha):",
-        "            def _h(_m, _inp, out):",
-        "                t = out[0] if isinstance(out, tuple) else out",
-        "                if _vec.shape[0] == t.shape[-1]:",
-        "                    t = t + _alpha * _vec.to(t.device, t.dtype)",
-        "                return (t,) + out[1:] if isinstance(out, tuple) else t",
-        "            return _h",
-        "        modules[layer].register_forward_hook(_make_steer(vec, alpha))",
-        "",
-        'dt = torch.long if cfg["input_dtype"] == "long" else torch.float32',
-        'sample = torch.zeros(tuple(cfg["input_shape"]), dtype=dt)',
-        "with torch.no_grad():",
-        "    out = model(sample)",
         f'print("Export:", {safe_name!r})',
-        'print("Input shape:", list(sample.shape))',
-        'print("Output:", out)',
-        "",
     ]
+    if is_lm:
+        infer_lines += [
+            'tok = AutoTokenizer.from_pretrained(HERE / "hf")',
+            'ids = tok(cfg["default_prompt"], return_tensors="pt")["input_ids"]',
+            "with torch.no_grad():",
+            "    gen = model.generate(ids, max_new_tokens=12, do_sample=False, pad_token_id=tok.pad_token_id)",
+            'print("Output:", tok.decode(gen[0], skip_special_tokens=True))',
+            "",
+        ]
+    else:
+        infer_lines += [
+            'dt = torch.long if cfg["input_dtype"] == "long" else torch.float32',
+            'sample = torch.zeros(tuple(cfg["input_shape"]), dtype=dt)',
+            "with torch.no_grad():",
+            "    out = model(sample)",
+            'print("Input shape:", list(sample.shape))',
+            'print("Output:", out)',
+            "",
+        ]
     (pkg_dir / "infer.py").write_text("\n".join(infer_lines), encoding="utf-8")
 
     readme_lines = [
         f"# Standalone Export: {safe_name}",
         "",
-        "Exported from **Local White-Box AI Workbench (Phase 3)** with zero workbench dependencies.",
+        "Exported from **Local White-Box AI Workbench** with no workbench dependencies.",
+        "Requires `torch` and `safetensors`" + (" and `transformers`." if is_lm else "."),
         "",
         f"- **Model ID:** `{session.model_id}` (`{session.model_key}`)",
         f"- **Branch:** `{session.current_branch}`",
@@ -1403,7 +1470,6 @@ def export_standalone_package(
     (pkg_dir / "README.md").write_text("\n".join(readme_lines), encoding="utf-8")
 
     zip_path = exports_root / f"{safe_name}.zip"
-    files_written = ["model_def.py", weights_file, "config.json", "infer.py", "README.md"]
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for fn in files_written:
             zf.write(pkg_dir / fn, arcname=f"{safe_name}/{fn}")

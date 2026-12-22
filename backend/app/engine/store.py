@@ -136,6 +136,7 @@ class WorkspaceStore:
         masks: Dict[str, torch.Tensor],
         extra_conn_weights: Dict[str, torch.Tensor],
         script_lines: List[str],
+        precision_backups: Optional[Dict[str, torch.Tensor]] = None,
     ) -> Dict[str, Any]:
         bdir = self._branch_path(model_id, branch_name)
         created_at = _now_iso()
@@ -146,6 +147,8 @@ class WorkspaceStore:
             bdir / "masks.safetensors",
         )
         self._save_or_unlink(extra_conn_weights, bdir / "extra_connections.safetensors")
+
+        self._save_or_unlink(precision_backups or {}, bdir / "fp32_backups.safetensors")
 
         script_path = bdir / "session_surgery.py"
         script_path.write_text(
@@ -182,6 +185,7 @@ class WorkspaceStore:
         Dict[str, torch.Tensor],
         Dict[str, torch.Tensor],
         Dict[str, torch.Tensor],
+        Dict[str, torch.Tensor],
         List[str],
     ]:
         validate_name(model_id, "model_id")
@@ -207,7 +211,9 @@ class WorkspaceStore:
             if script_path.exists()
             else []
         )
-        return meta, deltas, masks, extra_weights, script_lines
+        backups_path = bdir / "fp32_backups.safetensors"
+        backups = load_file(str(backups_path)) if backups_path.exists() else {}
+        return meta, deltas, masks, extra_weights, backups, script_lines
 
     def list_branches(self, model_id: str) -> List[Dict[str, Any]]:
         with self._connection() as conn:

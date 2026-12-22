@@ -366,7 +366,7 @@ class ModelSession:
         if tok.pad_token_id is None:
             tok.pad_token = tok.eos_token
         model = AutoModelForCausalLM.from_pretrained(
-            repo_or_path, local_files_only=self.local_files_only
+            repo_or_path, local_files_only=self.local_files_only, attn_implementation="eager"
         )
         self.tokenizer = tok
         arch = getattr(model.config, "model_type", "causal_lm")
@@ -486,7 +486,7 @@ class ModelSession:
                         elif conn["mode"] == "projected":
                             w = self.extra_conn_weights.get(cid)
                             if w is not None and w.shape == (t.shape[-1], src_t.shape[-1]):
-                                t = t + F.linear(src_t, w.to(device=t.device, dtype=t.dtype))
+                                t = t + float(conn["alpha"]) * F.linear(src_t, w.to(device=t.device, dtype=t.dtype))
 
                     # 2. Apply reversible concept steering vector (additive hook)
                     if _steer is not None:
@@ -529,6 +529,8 @@ class ModelSession:
                 raise IndexError(f"Weight index [{o}, {i}] out of bounds for shape ({out_d}, {in_d}).")
             old_val = float(get_canonical_weight(mod)[o, i].item())
             set_canonical_weight_value(mod, o, i, float(value))
+            if layer in self._fp32_weight_backups:
+                self._fp32_weight_backups[layer][o, i] = float(value)
             self.edge_soft_mutes.get(layer, {}).pop(f"{o}:{i}", None)
             self.script_lines.append(
                 f"session.edit_parameter({layer!r}, 'weight', [{o}, {i}], {float(value)!r})"
@@ -658,7 +660,7 @@ class ModelSession:
         }
         self.extra_connections.append(conn)
         if mode == "projected":
-            self.extra_conn_weights[cid] = torch.zeros(dst_out, src_out, dtype=torch.float32)
+            self.extra_conn_weights[cid] = torch.eye(dst_out, src_out, dtype=torch.float32)
 
         self._install_hooks()
         self.script_lines.append(
@@ -714,12 +716,21 @@ class ModelSession:
         )
 
         if mode == "active":
+            base_in, base_out = get_layer_dims(base_mod)
+            has_in = max(self.orig_in_map[layer]) < base_in and base_mod is not mod
+            no_base = {i for i in targets if not has_in or self.orig_out_map[layer][i] >= base_out}
+            mask = self.soft_masks.get(layer)
+            if any(mask is None or mask[i] != 0.0 for i in no_base):
+                raise ValueError(
+                    f"Neuron(s) {sorted(no_base)} of '{layer}' have no baseline weights to restore. "
+                    "Revert the architecture edit instead."
+                )
             if layer in self.soft_masks:
                 for i in targets:
                     self.soft_masks[layer][i] = 1.0
                 if torch.all(self.soft_masks[layer] == 1.0):
                     self.soft_masks.pop(layer, None)
-            for i in targets:
+            for i in [i for i in targets if i not in no_base]:
                 restore_output_neuron_from(
                     mod, base_mod, i, self.orig_out_map[layer][i], self.orig_in_map[layer]
                 )
@@ -1077,6 +1088,7 @@ class ModelSession:
             deltas=self._extract_deltas(),
             masks=self.soft_masks,
             extra_conn_weights=self.extra_conn_weights,
+            precision_backups=self._fp32_weight_backups,
             script_lines=self.script_lines,
         )
         self.current_branch = branch_name
@@ -1093,7 +1105,7 @@ class ModelSession:
         }
 
     def checkout_branch(self, branch_name: str) -> Dict[str, Any]:
-        meta, deltas, masks, extra_weights, script_lines = self.store.load_branch(
+        meta, deltas, masks, extra_weights, backups, script_lines = self.store.load_branch(
             self.model_id, branch_name
         )
         self._clear_hooks()
@@ -1146,7 +1158,7 @@ class ModelSession:
                     }
 
         self.precision_map = dict(meta.get("precision_map", {}))
-        self._fp32_weight_backups.clear()
+        self._fp32_weight_backups = dict(backups)
         self.script_lines = list(script_lines) if script_lines else self._initial_script_lines()
         self.current_branch = branch_name
         self._install_hooks()

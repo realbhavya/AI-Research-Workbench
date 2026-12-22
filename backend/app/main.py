@@ -1,9 +1,11 @@
+import os
 from pathlib import Path
 from typing import Optional
 
-import asyncio
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 
 from app.engine.architect import (
@@ -63,7 +65,7 @@ from app.schemas import (
     WeightEditRequest,
 )
 
-WORKSPACE_DIR = Path(__file__).resolve().parents[2] / "workspace"
+WORKSPACE_DIR = Path(os.environ.get("WB_WORKSPACE") or Path(__file__).resolve().parents[2] / "workspace")
 store = WorkspaceStore(WORKSPACE_DIR)
 registry = SessionRegistry(store)
 executor = MultiModelExecutor(registry, store)
@@ -72,9 +74,37 @@ app = FastAPI(
     title="Local White-Box AI Workbench API (Phase 3 — Synced Code Editor & Export)",
     version="0.4.0",
 )
+# The UI dev server, plus this server itself (Swagger at /docs).
+ALLOWED_ORIGINS = [f"http://{h}:{p}" for h in ("localhost", "127.0.0.1") for p in (5173, 8000)]
+
+
+class _OriginGuard:
+    """Refuses HTTP and WebSocket calls made by pages from other origins.
+
+    CORS alone is not enough: it does not cover WebSockets or "simple" requests.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            origin = dict(scope["headers"]).get(b"origin")
+            if origin is not None and origin.decode("latin-1") not in ALLOWED_ORIGINS:
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await Response("Origin not allowed", status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_OriginGuard)
+# Blocks DNS rebinding, where a foreign hostname is pointed at 127.0.0.1.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -473,10 +503,10 @@ live_hub = _LiveHub()
 
 def _notify_sync(event: dict) -> None:
     try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(live_hub.broadcast(event))
+        # Sync endpoints run in a worker thread, so hop back to the event loop.
+        anyio.from_thread.run(live_hub.broadcast, event)
     except RuntimeError:
-        pass
+        pass  # called outside a request thread
 
 
 @app.websocket("/ws/live")

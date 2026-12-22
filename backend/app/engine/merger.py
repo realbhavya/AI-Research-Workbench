@@ -73,6 +73,8 @@ def check_merge_compatibility(models: Dict[str, torch.nn.Module]) -> Dict[str, A
     mismatched: List[str] = []
     for name in names[1:]:
         sd = models[name].state_dict()
+        mismatched.extend(f"{k} (missing in {name})" for k in sorted(ref_keys - set(sd.keys())))
+        mismatched.extend(f"{k} (only in {name})" for k in sorted(set(sd.keys()) - ref_keys))
         shared &= set(sd.keys())
         for k in list(shared):
             if sd[k].shape != ref_sd[k].shape:
