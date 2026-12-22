@@ -120,6 +120,36 @@ with c.websocket_connect("/ws/live") as ws:
     ws.send_text("ping")
     assert ws.receive_json()["event"] == "trace_completed"
 
+# -------- undo --------
+s = load("u")
+
+
+def out(sess):
+    with torch.no_grad():
+        return sess.active_model(X)
+
+
+start = out(s)
+post("/models/u/undo", status=400)
+post("/models/u/steering/set", layer="fc1", vector=[1.0] * 6, alpha=2.0)
+steered = out(s)
+post("/models/u/surgery/dormancy", layer="fc1", mode="physical_slice", indices=[0])
+post("/models/u/undo")
+assert torch.allclose(out(s), steered), "undo applied hooks twice"
+post("/models/u/undo")
+assert torch.allclose(out(s), start)
+
+# -------- playground --------
+res = post("/models/u/infer", values=[0.0, 1.0])
+assert res["outputs"][0]["label"] == "1" and set(res["layers"]) == {"fc1", "fc2", "fc3"}
+post("/models/u/infer", status=400, values=[1.0])
+
+# -------- merged model is kept --------
+load("k")
+post("/graphs/g2/merge", model_ids=["u", "k"], output_model_id="merged_uk")
+assert any(m["model_id"] == "merged_uk" for m in c.get("/models").json()["models"])
+post("/graphs/g2/merge", status=400, model_ids=["u", "k"], output_model_id="merged_uk")
+
 # -------- causal LM (tiny random GPT-2, no download) --------
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast

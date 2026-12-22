@@ -10,8 +10,9 @@ import tempfile
 import textwrap
 import typing
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -855,8 +856,12 @@ def _smart_transfer_weights(
 
 
 def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
+    session._clear_hooks()
+    model_copy = copy.deepcopy(session.active_model).to("cpu")
+    session._install_hooks()
     return {
-        "active_model": copy.deepcopy(session.active_model).to("cpu"),
+        "active_model": model_copy,
+        "current_branch": session.current_branch,
         "layer_names": list(session.layer_names),
         "paired_next": copy.deepcopy(session.paired_next),
         "orig_out_map": copy.deepcopy(session.orig_out_map),
@@ -898,6 +903,7 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.precision_map = dict(snap["precision_map"])
     session._fp32_weight_backups = {k: v.clone() for k, v in snap["_fp32_weight_backups"].items()}
     session.arch_source = snap["arch_source"]
+    session.current_branch = snap["current_branch"]
     session.script_lines = list(snap["script_lines"])
     session._install_hooks()
 
@@ -1080,6 +1086,26 @@ def revert_architecture(session: ModelSession, to_base: bool = False) -> Dict[st
     _restore_session_state(session, snap)
     session.script_lines.append("# [Phase 3] Reverted last architecture edit")
     return {"status": "reverted", "history_count": len(session.arch_history)}
+
+
+# -------------------- Undo --------------------
+
+@contextmanager
+def undoable(session: ModelSession) -> Iterator[None]:
+    """Records the state before a change, only if the change succeeds."""
+    snap = _snapshot_session_state(session)
+    yield
+    # Snapshots hold a full model copy, so large models keep just one step.
+    keep = 1 if sum(p.numel() for p in session.active_model.parameters()) > 50_000_000 else 10
+    session.undo_stack.append(snap)
+    del session.undo_stack[:-keep]
+
+
+def undo_last_change(session: ModelSession) -> Dict[str, Any]:
+    if not session.undo_stack:
+        raise ValueError("Nothing to undo.")
+    _restore_session_state(session, session.undo_stack.pop())
+    return {"status": "undone", "undo_depth": len(session.undo_stack)}
 
 
 # -------------------- Sandboxed Surgery Script Runner --------------------

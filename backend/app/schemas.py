@@ -248,3 +248,8 @@ class CustomOpBenchmarkRequest(BaseModel):
 
 class ExportPackageRequest(BaseModel):
     export_name: Optional[str] = None
+
+
+class InferRequest(BaseModel):
+    values: Optional[List[float]] = Field(None, max_length=4096)
+    prompt: Optional[str] = Field(None, max_length=4000)

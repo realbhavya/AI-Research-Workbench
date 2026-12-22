@@ -1219,3 +1219,46 @@ def generate_report(
         ),
         "patch_summary": patch_res["summary"] if patch_res else None,
     }
+
+
+def run_infer(
+    session: ModelSession,
+    values: Optional[List[float]] = None,
+    prompt: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Runs one user-supplied input and reports the output and how strongly each layer fired."""
+    task = session.meta["task"]
+    dev = get_model_device(session.active_model)
+    if task == "causal_lm":
+        inp, _ = _tokenize_single(session, prompt or session.meta["default_prompt"], dev)
+    else:
+        dim = int(session.meta["input_dim"])
+        if values is None or len(values) != dim or not all(math.isfinite(v) for v in values):
+            raise ValueError(f"Enter exactly {dim} numbers.")
+        inp = torch.tensor([values], dtype=torch.float32).to(dev)
+
+    logits, _, captured = _capture_activations(session, inp, session.layer_names)
+    if task == "causal_lm":
+        outputs = [
+            {"label": d["token"], "prob": d["prob"]}
+            for d in _decode_token_probs(session.tokenizer, logits[0, -1], top_k=5)
+        ]
+    elif task == "binary_classification":
+        p1 = round(float(torch.sigmoid(logits[0, 0]).item()), 5)
+        outputs = [{"label": "1", "prob": p1}, {"label": "0", "prob": round(1.0 - p1, 5)}]
+        outputs.sort(key=lambda o: -o["prob"])
+    else:
+        probs = F.softmax(logits[0], dim=-1)
+        outputs = [
+            {"label": str(int(i)), "prob": round(float(probs[i].item()), 5)}
+            for i in torch.argsort(probs, descending=True)[:5]
+        ]
+
+    layers = {}
+    for name, act in captured.items():
+        last = act.reshape(-1, act.shape[-1])[-1]  # last token, or the single sample
+        layers[name] = {
+            "mean_abs": round(float(last.abs().mean().item()), 5),
+            "values": [round(float(v), 4) for v in last[:16].tolist()],
+        }
+    return {"outputs": outputs, "layers": layers}

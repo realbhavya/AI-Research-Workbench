@@ -17,6 +17,8 @@ from app.engine.architect import (
     list_exports,
     revert_architecture,
     run_surgery_script_sandboxed,
+    undo_last_change,
+    undoable,
 )
 from app.engine.diff import run_eval_diff
 from app.engine.graph import GraphEdge, GraphNode, ModelGraph, MultiModelExecutor
@@ -28,6 +30,7 @@ from app.engine.tracer import (
     generate_report,
     run_activation_patch,
     run_contrastive_scan,
+    run_infer,
     run_sae_decompose,
     run_trace,
 )
@@ -63,6 +66,7 @@ from app.schemas import (
     TraceReportRequest,
     TraceRequest,
     WeightEditRequest,
+    InferRequest,
 )
 
 WORKSPACE_DIR = Path(os.environ.get("WB_WORKSPACE") or Path(__file__).resolve().parents[2] / "workspace")
@@ -216,7 +220,8 @@ def get_model_graph(
 def edit_parameter(model_id: str, req: WeightEditRequest):
     try:
         session = registry.get(model_id)
-        result = session.edit_parameter(req.layer, req.param, req.index, req.value)
+        with undoable(session):
+            result = session.edit_parameter(req.layer, req.param, req.index, req.value)
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
         return result
@@ -228,7 +233,8 @@ def edit_parameter(model_id: str, req: WeightEditRequest):
 def edit_edge(model_id: str, req: EdgeSurgeryRequest):
     try:
         session = registry.get(model_id)
-        result = session.edit_edge(req.layer, req.out_idx, req.in_idx, req.mode)
+        with undoable(session):
+            result = session.edit_edge(req.layer, req.out_idx, req.in_idx, req.mode)
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
         return result
@@ -240,13 +246,14 @@ def edit_edge(model_id: str, req: EdgeSurgeryRequest):
 def add_skip(model_id: str, req: AddSkipConnectionRequest):
     try:
         session = registry.get(model_id)
-        result = session.add_skip_connection(
-            source_layer=req.source_layer,
-            target_layer=req.target_layer,
-            mode=req.mode,
-            alpha=req.alpha,
-            connection_id=req.connection_id,
-        )
+        with undoable(session):
+            result = session.add_skip_connection(
+                source_layer=req.source_layer,
+                target_layer=req.target_layer,
+                mode=req.mode,
+                alpha=req.alpha,
+                connection_id=req.connection_id,
+            )
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
         return result
@@ -258,7 +265,8 @@ def add_skip(model_id: str, req: AddSkipConnectionRequest):
 def remove_skip(model_id: str, req: RemoveSkipConnectionRequest):
     try:
         session = registry.get(model_id)
-        result = session.remove_skip_connection(req.connection_id)
+        with undoable(session):
+            result = session.remove_skip_connection(req.connection_id)
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
         return result
@@ -272,14 +280,15 @@ def remove_skip(model_id: str, req: RemoveSkipConnectionRequest):
 def apply_dormancy(model_id: str, req: DormancyRequest):
     try:
         session = registry.get(model_id)
-        result = session.apply_dormancy(
-            layer=req.layer,
-            mode=req.mode,
-            indices=req.indices,
-            selector=req.selector,
-            solo=req.solo,
-            next_layer=req.next_layer,
-        )
+        with undoable(session):
+            result = session.apply_dormancy(
+                layer=req.layer,
+                mode=req.mode,
+                indices=req.indices,
+                selector=req.selector,
+                solo=req.solo,
+                next_layer=req.next_layer,
+            )
         if req.run_eval:
             result["impact_diff"] = run_eval_diff(session)
         return result
@@ -295,6 +304,22 @@ def suggest_dormancy(model_id: str, req: DormancySuggestRequest):
             layer=req.layer, method=req.method, top_k=req.top_k, prompt=req.prompt
         )
     except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/undo")
+def undo(model_id: str):
+    try:
+        return undo_last_change(registry.get(model_id))
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/infer")
+def infer(model_id: str, req: InferRequest):
+    try:
+        return run_infer(registry.get(model_id), values=req.values, prompt=req.prompt)
+    except (KeyError, ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
@@ -334,7 +359,8 @@ def commit_branch(model_id: str, req: CommitBranchRequest):
 def checkout_branch(model_id: str, req: CheckoutBranchRequest):
     try:
         session = registry.get(model_id)
-        return session.checkout_branch(req.name)
+        with undoable(session):
+            return session.checkout_branch(req.name)
     except (KeyError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=404 if isinstance(exc, FileNotFoundError) else 400, detail=str(exc)
@@ -377,7 +403,8 @@ def apply_preset(model_id: str, preset_id: str):
     try:
         session = registry.get(model_id)
         preset = store.get_preset(preset_id)
-        return session.apply_preset(preset["payload"])
+        with undoable(session):
+            return session.apply_preset(preset["payload"])
     except (KeyError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=404 if isinstance(exc, (KeyError, FileNotFoundError)) else 400,
@@ -539,13 +566,14 @@ def get_steering_vectors(model_id: str):
 def set_steering_vector(model_id: str, req: SteeringVectorRequest):
     try:
         session = registry.get(model_id)
-        res = session.set_steering_vector(
-            layer=req.layer,
-            vector=req.vector,
-            alpha=req.alpha,
-            label=req.label,
-            normalize=req.normalize,
-        )
+        with undoable(session):
+            res = session.set_steering_vector(
+                layer=req.layer,
+                vector=req.vector,
+                alpha=req.alpha,
+                label=req.label,
+                normalize=req.normalize,
+            )
         if req.run_eval:
             res["impact_diff"] = run_eval_diff(session)
         _notify_sync({"event": "steering_updated", "model_id": model_id, "layer": req.layer, "alpha": req.alpha})
@@ -558,7 +586,8 @@ def set_steering_vector(model_id: str, req: SteeringVectorRequest):
 def remove_steering_vector(model_id: str, req: RemoveSteeringRequest):
     try:
         session = registry.get(model_id)
-        res = session.remove_steering_vector(req.layer)
+        with undoable(session):
+            res = session.remove_steering_vector(req.layer)
         if req.run_eval:
             res["impact_diff"] = run_eval_diff(session)
         _notify_sync({"event": "steering_removed", "model_id": model_id, "layer": req.layer})
@@ -571,7 +600,8 @@ def remove_steering_vector(model_id: str, req: RemoveSteeringRequest):
 def clear_steering_vectors(model_id: str):
     try:
         session = registry.get(model_id)
-        res = session.clear_steering_vectors()
+        with undoable(session):
+            res = session.clear_steering_vectors()
         _notify_sync({"event": "steering_cleared", "model_id": model_id})
         return res
     except KeyError as exc:
@@ -736,13 +766,16 @@ def validate_arch_code(model_id: str, req: ArchValidateRequest):
 def apply_arch_code(model_id: str, req: ArchApplyRequest):
     try:
         session = registry.get(model_id)
-        res = apply_architecture_code(
-            session,
-            code=req.code,
-            transfer_policy=req.transfer_policy,
-            init_new=req.init_new,
-            timeout_s=req.timeout_s,
-        )
+        with undoable(session):
+            res = apply_architecture_code(
+                session,
+                code=req.code,
+                transfer_policy=req.transfer_policy,
+                init_new=req.init_new,
+                timeout_s=req.timeout_s,
+            )
+        if res.get("rolled_back"):
+            session.undo_stack.pop()  # nothing changed
         if req.run_eval and not res.get("rolled_back"):
             try:
                 res["impact_diff"] = run_eval_diff(session)
@@ -763,7 +796,8 @@ def apply_arch_code(model_id: str, req: ArchApplyRequest):
 def revert_arch_code(model_id: str, req: ArchRevertRequest):
     try:
         session = registry.get(model_id)
-        res = revert_architecture(session, to_base=req.to_base)
+        with undoable(session):
+            res = revert_architecture(session, to_base=req.to_base)
         if req.run_eval:
             try:
                 res["impact_diff"] = run_eval_diff(session)
@@ -779,7 +813,10 @@ def revert_arch_code(model_id: str, req: ArchRevertRequest):
 def run_script_sandbox(model_id: str, req: ScriptRunRequest):
     try:
         session = registry.get(model_id)
-        res = run_surgery_script_sandboxed(session, req.script)
+        with undoable(session):
+            res = run_surgery_script_sandboxed(session, req.script)
+        if res.get("rolled_back"):
+            session.undo_stack.pop()  # nothing changed
         if req.run_eval and not res.get("rolled_back"):
             try:
                 res["impact_diff"] = run_eval_diff(session)
@@ -795,7 +832,8 @@ def run_script_sandbox(model_id: str, req: ScriptRunRequest):
 def set_precision(model_id: str, req: PrecisionRequest):
     try:
         session = registry.get(model_id)
-        res = session.set_layer_precision(req.layer, req.precision)
+        with undoable(session):
+            res = session.set_layer_precision(req.layer, req.precision)
         if req.run_eval:
             res["impact_diff"] = run_eval_diff(session)
         _notify_sync({"event": "precision_updated", "model_id": model_id, "layer": req.layer, "precision": req.precision})
@@ -808,7 +846,8 @@ def set_precision(model_id: str, req: PrecisionRequest):
 def reset_precision(model_id: str):
     try:
         session = registry.get(model_id)
-        res = session.clear_precision()
+        with undoable(session):
+            res = session.clear_precision()
         _notify_sync({"event": "precision_reset", "model_id": model_id})
         return res
     except KeyError as exc:
@@ -865,5 +904,7 @@ def download_export_zip(model_id: str, export_name: str):
         )
 
 
+from app.hf_routes import router as hf_router
 from app.phase4_routes import mount_phase4_routes
-mount_phase4_routes(app, registry.sessions)
+mount_phase4_routes(app, registry)
+app.include_router(hf_router)

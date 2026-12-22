@@ -294,6 +294,7 @@ class ModelSession:
         self.precision_map: Dict[str, str] = {}
         self._fp32_weight_backups: Dict[str, torch.Tensor] = {}
         self.arch_source: Optional[str] = None
+        self.undo_stack: List[Dict[str, Any]] = []
         self.arch_history: List[Dict[str, Any]] = []  # layer -> {'vector': Tensor, 'alpha': float, 'label': str}
 
         self._hooks: List[Any] = []
@@ -1270,6 +1271,16 @@ class ModelSession:
                 "base_total_params": sum(p.numel() for p in self.base_model.parameters()),
                 "extra_connections": self.extra_connections,
                 "steering_vectors": self.list_steering_vectors(),
+                "task": self.meta.get("task"),
+                "undo_depth": len(self.undo_stack),
+                # ponytail: first 32 only; enough to pick from in the playground
+                "samples": [
+                    {"label": str(label), "values": values}
+                    for label, values in zip(
+                        self.meta.get("sample_labels", [])[:32],
+                        self.meta["eval_inputs"][:32].tolist() if "eval_inputs" in self.meta else [],
+                    )
+                ],
                 "nodes": nodes,
                 "edges": edges,
             }
