@@ -1647,7 +1647,7 @@ aside.pane {
 }
 
 /* wires: bigger handles, legal drop targets, edit box and hover text */
-.react-flow__handle { width: 10px; height: 10px; }
+.react-flow__handle { width: 10px; height: 10px; z-index: 1; } /* above the node body, or half the dot is unclickable */
 .react-flow__handle:hover { background: var(--accent); }
 .react-flow__node.can-drop .react-flow__handle { background: var(--green); box-shadow: 0 0 0 4px var(--accent-glow); }
 .wire-wrap { position: relative; height: 100%; }
@@ -1661,3 +1661,12 @@ aside.pane {
 }
 .wire-pop { width: 236px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
 .wire-tip { max-width: 250px; padding: 6px 8px; font-size: 11px; pointer-events: none; }
+
+/* Graph tab: "+" on arrows and the add-node menu */
+.edge-plus { position: absolute; pointer-events: all; display: flex; gap: 4px; align-items: center; }
+.edge-plus button {
+  width: 18px; height: 18px; padding: 0; line-height: 1; border-radius: 50%; cursor: pointer;
+  background: var(--bg-panel-elevated); color: inherit; border: 1px solid var(--border-strong); opacity: 0.55;
+}
+.edge-plus button:hover, .edge-plus button:focus-visible { opacity: 1; background: var(--accent); }
+.add-menu { width: 190px; max-height: 225px; overflow-y: auto; }

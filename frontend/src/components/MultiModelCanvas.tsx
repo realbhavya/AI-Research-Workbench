@@ -1,12 +1,18 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactFlow, {
   Background,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
+  getBezierPath,
   MarkerType,
   Position,
   type Connection,
   type Edge,
+  type EdgeProps,
   type Node,
+  type OnConnectStartParams,
+  type ReactFlowInstance,
 } from "reactflow";
 import { useInteractiveGraph } from "./flowHooks";
 import { api } from "../api";
@@ -33,31 +39,196 @@ interface Props {
   notify: (msg: string, isError?: boolean) => void;
 }
 
+type XY = { x: number; y: number };
+
+/** Where the add-node menu is, and what the new node should be wired to. */
+interface Menu {
+  screen: XY;
+  flow: XY;
+  from?: { id: string; backwards: boolean };
+  edgeId?: string;
+}
+
+interface NewNode {
+  kind: GraphNodeKind;
+  model_id?: string;
+}
+
+// ponytail: positions live in this browser only; put them in the graph definition if layouts need to travel
+const posKey = (graphId: string) => `wb_graph_pos_${graphId}`;
+function loadPositions(graphId: string): Record<string, XY> {
+  try {
+    return JSON.parse(localStorage.getItem(posKey(graphId)) ?? "{}");
+  } catch {
+    return {};
+  }
+}
+function savePositions(graphId: string, positions: Record<string, XY>) {
+  localStorage.setItem(posKey(graphId), JSON.stringify(positions));
+}
+
+/** Columns by distance from the inputs, following forward arrows. */
+function tidyLayout(g: ModelGraphDef): Record<string, XY> {
+  const depth: Record<string, number> = Object.fromEntries(g.nodes.map((n) => [n.id, 0]));
+  // one pass per node is enough for any acyclic path, and still ends if there is a loop
+  for (let i = 0; i < g.nodes.length; i++) {
+    for (const e of g.edges) {
+      if (!e.is_feedback) depth[e.target] = Math.max(depth[e.target], Math.min(depth[e.source] + 1, g.nodes.length));
+    }
+  }
+  const rows: Record<number, number> = {};
+  return Object.fromEntries(
+    g.nodes.map((n) => {
+      const row = (rows[depth[n.id]] = (rows[depth[n.id]] ?? -1) + 1);
+      return [n.id, { x: 60 + depth[n.id] * 260, y: 60 + row * 130 }];
+    })
+  );
+}
+
+/** An arrow with a "+" in the middle that inserts a node. */
+const PlusEdge: React.FC<EdgeProps> = (p) => {
+  const [path, x, y] = getBezierPath(p);
+  return (
+    <>
+      <BaseEdge path={path} markerEnd={p.markerEnd} style={p.style} />
+      <EdgeLabelRenderer>
+        <div className="edge-plus nodrag nopan" style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}>
+          {p.data?.feedback && <span className="badge amber">feedback</span>}
+          {p.data?.onInsert && (
+            <button title="Insert a node here" aria-label="Insert a node on this arrow"
+              onClick={(e) => p.data.onInsert(p.id, { x, y }, e)}>
+              +
+            </button>
+          )}
+        </div>
+      </EdgeLabelRenderer>
+    </>
+  );
+};
+const edgeTypes = { plus: PlusEdge };
+
 const DagGraph: React.FC<{
   nodes: Node[];
   edges: Edge[];
   editable: boolean;
+  models: LoadedModelSummary[];
   onConnect: (c: Connection) => void;
+  onReconnect: (edgeId: string, c: Connection) => void;
   onRemove: (nodeIds: string[], edgeIds: string[]) => void;
+  onAdd: (node: NewNode, menu: Menu) => void;
+  onMoved: (positions: Record<string, XY>) => void;
   onOpen: (id: string) => void;
-}> = ({ nodes, edges, editable, onConnect, onRemove, onOpen }) => {
-  const flow = useInteractiveGraph(nodes, edges);
+}> = ({ nodes, edges, editable, models, onConnect, onReconnect, onRemove, onAdd, onMoved, onOpen }) => {
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const flowRef = useRef<ReactFlowInstance | null>(null);
+  const drag = useRef<OnConnectStartParams | null>(null);
+  const connected = useRef(false);
+  const updating = useRef(false);
+  const justOpened = useRef(false);
+
+  const spot = (e: { clientX: number; clientY: number }) => {
+    const box = wrap.current!.getBoundingClientRect();
+    return {
+      x: Math.max(4, Math.min(e.clientX - box.left, box.width - 200)),
+      y: Math.max(4, Math.min(e.clientY - box.top, box.height - 230)),
+    };
+  };
+
+  const withPlus = useMemo(
+    () =>
+      edges.map((e) => ({
+        ...e,
+        type: "plus",
+        data: {
+          ...e.data,
+          onInsert: editable
+            ? (edgeId: string, at: XY, ev: React.MouseEvent) => setMenu({ edgeId, flow: at, screen: spot(ev) })
+            : undefined,
+        },
+      })),
+    [edges, editable]
+  );
+  const flow = useInteractiveGraph(nodes, withPlus);
+
+  useEffect(() => {
+    const close = (e: KeyboardEvent) => e.key === "Escape" && setMenu(null);
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, []);
+
+  const choices: Array<NewNode & { label: string }> = [
+    ...models.map((m) => ({ kind: "model" as const, model_id: m.model_id, label: `Model: ${m.model_id}` })),
+    { kind: "aggregator", label: "Aggregator" },
+    ...(menu?.edgeId ? [] : menu?.from?.backwards
+      ? [{ kind: "input" as const, label: "Input" }]
+      : [{ kind: "output" as const, label: "Output" }]),
+  ];
+
   return (
-    <ReactFlow
-      {...flow}
-      fitView
-      fitViewOptions={{ maxZoom: 1.2 }}
-      minZoom={0.1}
-      nodesConnectable={editable}
-      deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
-      onConnect={onConnect}
-      onNodesDelete={(ns) => onRemove(ns.map((n) => n.id), [])}
-      onEdgesDelete={(es) => onRemove([], es.map((e) => e.id))}
-      onNodeDoubleClick={(_, node) => onOpen(node.id)}
-    >
-      <Background color="var(--canvas-dot)" gap={22} size={1.25} />
-      <Controls />
-    </ReactFlow>
+    <div ref={wrap} className="wire-wrap">
+      <ReactFlow
+        {...flow}
+        edgeTypes={edgeTypes}
+        fitView
+        fitViewOptions={{ maxZoom: 1.2 }}
+        minZoom={0.1}
+        nodesConnectable={editable}
+        edgesUpdatable={editable}
+        deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
+        onInit={(instance) => (flowRef.current = instance)}
+        onConnectStart={(_, params) => {
+          setMenu(null);
+          drag.current = params;
+          connected.current = false;
+        }}
+        onConnect={(c) => {
+          connected.current = true;
+          onConnect(c);
+        }}
+        onConnectEnd={(e) => {
+          // released on empty canvas: offer to create the node there
+          const from = drag.current;
+          if (connected.current || updating.current || !editable || !from?.nodeId) return;
+          if (!("clientX" in e) || !(e.target as Element).classList.contains("react-flow__pane")) return;
+          // the browser follows this release with a click on the canvas; don't let it close the menu
+          justOpened.current = true;
+          setTimeout(() => (justOpened.current = false));
+          setMenu({
+            screen: spot(e),
+            flow: flowRef.current!.screenToFlowPosition({ x: e.clientX, y: e.clientY }),
+            from: { id: from.nodeId, backwards: from.handleType === "target" },
+          });
+        }}
+        onEdgeUpdateStart={() => (updating.current = true)}
+        onEdgeUpdate={(edge, c) => onReconnect(edge.id, c)}
+        onEdgeUpdateEnd={() => (updating.current = false)}
+        onNodeDragStop={() =>
+          onMoved(Object.fromEntries(flowRef.current!.getNodes().map((n) => [n.id, n.position])))
+        }
+        onPaneClick={() => !justOpened.current && setMenu(null)}
+        onNodesDelete={(ns) => onRemove(ns.map((n) => n.id), [])}
+        onEdgesDelete={(es) => onRemove([], es.map((e) => e.id))}
+        onNodeDoubleClick={(_, node) => onOpen(node.id)}
+      >
+        <Background color="var(--canvas-dot)" gap={22} size={1.25} />
+        <Controls />
+      </ReactFlow>
+      {menu && (
+        <div className="wire-pop add-menu" style={{ left: menu.screen.x, top: menu.screen.y }} role="menu">
+          <strong>{menu.edgeId ? "Insert here" : "Add a node"}</strong>
+          {choices.map((c) => (
+            <button key={c.label} role="menuitem" className="btn btn-sm"
+              onClick={() => {
+                onAdd({ kind: c.kind, model_id: c.model_id }, menu);
+                setMenu(null);
+              }}>
+              {c.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -85,6 +256,10 @@ export const MultiModelCanvas: React.FC<Props> = ({
   const [compat, setCompat] = useState<GraphCompatibilityResponse | null>(null);
   const [lastRun, setLastRun] = useState<GraphRunResponse | null>(null);
   const [draft, setDraft] = useState<ModelGraphDef | null>(null);
+  const [layoutVersion, setLayoutVersion] = useState(0);
+  const history = useRef<ModelGraphDef[]>([]);
+  const sameTick = useRef(false);
+  const latest = useRef<ModelGraphDef | null>(null);
 
   const currentGraph: ModelGraphDef | null = useMemo(() => {
     if (draft && draft.graph_id === activeGraphId) return draft;
@@ -141,6 +316,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
         ],
       };
       await api.saveGraph(demo);
+      history.current = [];
       setDraft(null);
       onActiveGraphChange("ens3");
       await onGraphsUpdated();
@@ -150,46 +326,117 @@ export const MultiModelCanvas: React.FC<Props> = ({
     }
   };
 
-  const ensureDraft = (): ModelGraphDef => {
-    if (currentGraph) return structuredClone(currentGraph);
-    return {
-      graph_id: (newGraphId.trim() || "custom_graph"),
+  latest.current = currentGraph;
+
+  /** Every edit goes through here so it can be undone. */
+  const mutate = (change: (g: ModelGraphDef) => void) => {
+    const base = latest.current ?? {
+      graph_id: newGraphId.trim() || "custom_graph",
       max_loop_iters: 1,
       max_gpu_models: 1,
       nodes: [],
       edges: [],
     };
+    const g = structuredClone(base);
+    change(g);
+    // deleting a node fires two callbacks in the same tick: that is one undo step
+    if (!sameTick.current) {
+      history.current.push(base);
+      sameTick.current = true;
+      queueMicrotask(() => (sameTick.current = false));
+    }
+    latest.current = g;
+    setDraft(g);
+    if (g.graph_id !== activeGraphId) onActiveGraphChange(g.graph_id);
   };
 
+  const undoEdit = () => {
+    const prev = history.current.pop();
+    if (!prev || prev.graph_id !== activeGraphId) return;
+    const saved = graphs.find((x) => x.graph_id === prev.graph_id);
+    setDraft(JSON.stringify(saved) === JSON.stringify(prev) ? null : prev);
+  };
+
+  const undoRef = useRef(undoEdit);
+  undoRef.current = undoEdit;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const typing = (e.target as HTMLElement).closest?.("input, textarea, select");
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !typing) {
+        e.preventDefault();
+        undoRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const addNode = () => {
-    if (!nodeId.trim()) return;
-    const g = ensureDraft();
+    const id = nodeId.trim();
+    if (!id) return;
     const n: GraphNodeDef = {
-      id: nodeId.trim(),
+      id,
       kind: nodeKind,
       model_id: nodeKind === "model" ? nodeModelId || models[0]?.model_id || null : null,
       agg_mode: nodeKind === "aggregator" ? nodeAgg : "passthrough",
       group: nodeGroup.trim() || null,
     };
-    g.nodes = [...g.nodes.filter((x) => x.id !== n.id), n];
-    onActiveGraphChange(g.graph_id);
-    setDraft(g);
+    mutate((g) => {
+      g.nodes = [...g.nodes.filter((x) => x.id !== n.id), n];
+    });
     setNodeId("");
   };
 
-  // Functional update: deleting a node fires two callbacks in the same tick.
-  const mutate = (change: (g: ModelGraphDef) => void) =>
-    setDraft((prev) => {
-      const g = prev && prev.graph_id === activeGraphId ? structuredClone(prev) : ensureDraft();
-      change(g);
-      return g;
-    });
+  const newEdge = (source: string, target: string, is_feedback: boolean) => ({
+    id: `e_${Math.random().toString(36).slice(2, 9)}`,
+    source,
+    target,
+    is_feedback,
+  });
 
   const addEdge = ({ source, target }: Connection) => {
     if (!source || !target) return;
     mutate((g) => {
-      g.edges = [...g.edges, { id: `e_${Date.now().toString(36)}`, source, target, is_feedback: edgeFeedback }];
+      g.edges = [...g.edges, newEdge(source, target, edgeFeedback)];
     });
+  };
+
+  const reconnect = (edgeId: string, { source, target }: Connection) => {
+    if (!source || !target) return;
+    mutate((g) => {
+      g.edges = g.edges.map((e) => (e.id === edgeId ? { ...e, source, target } : e));
+    });
+  };
+
+  const addFromMenu = (node: NewNode, menu: Menu) => {
+    const taken = new Set(currentGraph?.nodes.map((n) => n.id));
+    const stem =
+      node.kind === "model" ? `m_${node.model_id}` : { aggregator: "agg", input: "in", output: "out" }[node.kind];
+    let id = stem;
+    for (let i = 2; taken.has(id); i++) id = `${stem}${i}`;
+    if (currentGraph) {
+      savePositions(currentGraph.graph_id, {
+        ...loadPositions(currentGraph.graph_id),
+        [id]: { x: menu.flow.x - (menu.from?.backwards ? 190 : menu.edgeId ? 96 : 0), y: menu.flow.y - 30 },
+      });
+    }
+    mutate((g) => {
+      g.nodes.push({ id, kind: node.kind, model_id: node.model_id ?? null, agg_mode: node.kind === "aggregator" ? "mean" : "passthrough", group: null });
+      const old = g.edges.find((e) => e.id === menu.edgeId);
+      if (old) {
+        g.edges = g.edges.filter((e) => e !== old);
+        g.edges.push(newEdge(old.source, id, false), newEdge(id, old.target, Boolean(old.is_feedback)));
+      } else if (menu.from) {
+        const [source, target] = menu.from.backwards ? [id, menu.from.id] : [menu.from.id, id];
+        g.edges.push(newEdge(source, target, edgeFeedback));
+      }
+    });
+  };
+
+  const tidy = () => {
+    if (!currentGraph) return;
+    savePositions(currentGraph.graph_id, tidyLayout(currentGraph));
+    setLayoutVersion((v) => v + 1);
   };
 
   const remove = (nodeIds: string[], edgeIds: string[]) =>
@@ -204,6 +451,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
     if (!currentGraph) return;
     try {
       const res = await api.saveGraph(currentGraph);
+      history.current = [];
       setDraft(null);
       await onGraphsUpdated();
       notify(`Saved graph '${res.graph_id}' (${res.model_count} model(s), ${res.edge_count} edge(s)).`);
@@ -334,6 +582,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
       output: 3,
     };
     const colRows: Record<number, number> = {};
+    const placed = loadPositions(currentGraph.graph_id);
     const nodes: Node[] = currentGraph.nodes.map((n) => {
       const c = kindCol[n.kind];
       const r = colRows[c] ?? 0;
@@ -351,7 +600,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
         type: n.kind === "input" || n.kind === "output" ? n.kind : "default",
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
-        position: { x: 60 + c * 255, y: 60 + r * 124 },
+        position: placed[n.id] ?? { x: 60 + c * 255, y: 60 + r * 124 },
         data: {
           label: (
             <div className={`wf-node kind-${n.kind}`}>
@@ -381,7 +630,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
       source: e.source,
       target: e.target,
       animated: Boolean(e.is_feedback),
-      label: e.is_feedback ? "feedback" : undefined,
+      data: { feedback: Boolean(e.is_feedback) },
       markerEnd: { type: MarkerType.ArrowClosed, color: e.is_feedback ? "var(--amber)" : "var(--edge-stroke)" },
       style: {
         stroke: e.is_feedback ? "var(--amber)" : "var(--edge-stroke)",
@@ -390,7 +639,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
       },
     }));
     return { nodes, edges };
-  }, [currentGraph, collapseGroups]);
+  }, [currentGraph, collapseGroups, layoutVersion]); // layoutVersion: Tidy up rewrote the saved positions
 
   return (
     <div className="center-stage canvas-transparent">
@@ -401,6 +650,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
             style={{ width: 135 }}
             value={activeGraphId}
             onChange={(e) => {
+              history.current = [];
               setDraft(null);
               onActiveGraphChange(e.target.value);
             }}
@@ -420,6 +670,12 @@ export const MultiModelCanvas: React.FC<Props> = ({
             onClick={() => setCollapseGroups((v) => !v)}
           >
             {collapseGroups ? "Expand Macro-Groups" : "Collapse Macro-Groups"}
+          </button>
+          <button className="btn btn-sm" onClick={tidy} disabled={collapseGroups} title="Arrange nodes left to right">
+            Tidy up
+          </button>
+          <button className="btn btn-sm" onClick={undoEdit} title="Undo the last graph edit (Ctrl+Z)">
+            Undo edit
           </button>
           <button className="btn btn-sm" onClick={runCompat}>Scan Compatibility</button>
           <button className="btn btn-sm btn-primary" onClick={runGraphNow}>Run Graph</button>
@@ -462,7 +718,7 @@ export const MultiModelCanvas: React.FC<Props> = ({
         <button className="btn btn-sm" onClick={addNode}>+ Node</button>
 
         <span className="dim">|</span>
-        <span className="dim">Drag from one node to another to connect. Select and press Delete to remove.</span>
+        <span className="dim">Drag between nodes to connect, or onto empty space to add one. + inserts, Delete removes.</span>
         <label className="row dim" title="New arrows loop back and run as a bounded feedback loop">
           <input type="checkbox" checked={edgeFeedback} onChange={(e) => setEdgeFeedback(e.target.checked)} />
           feedback arrows
@@ -491,11 +747,17 @@ export const MultiModelCanvas: React.FC<Props> = ({
         <div style={{ position: "relative", minHeight: 0, height: "100%" }}>
           {currentGraph ? (
             <DagGraph
-              key={`${currentGraph.graph_id}-${collapseGroups}`}
+              key={`${currentGraph.graph_id}-${collapseGroups}-${layoutVersion}`}
               nodes={rfData.nodes}
               edges={rfData.edges}
               editable={!collapseGroups}
+              models={models}
               onConnect={addEdge}
+              onReconnect={reconnect}
+              onAdd={addFromMenu}
+              onMoved={(positions) => {
+                if (!collapseGroups) savePositions(currentGraph.graph_id, positions);
+              }}
               onRemove={remove}
               onOpen={(id) => {
                 const found = currentGraph.nodes.find((x) => x.id === id);

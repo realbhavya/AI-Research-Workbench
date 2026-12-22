@@ -612,7 +612,8 @@ export default function App() {
   };
 
   const handleUndo = async () => {
-    if (!activeModelId || !zoom0?.undo_depth) return;
+    // the Graph tab has its own undo; don't change a model the user can't see
+    if (mode === "multi" || !activeModelId || !zoom0?.undo_depth) return;
     try {
       await api.undo(activeModelId);
       await Promise.all([refreshModels(), refreshActiveModel(activeModelId)]);
@@ -762,7 +763,7 @@ export default function App() {
           <button
             className="icon-btn"
             onClick={handleUndo}
-            disabled={!zoom0?.undo_depth}
+            disabled={mode === "multi" || !zoom0?.undo_depth}
             title="Undo the last change (Ctrl+Z)"
             aria-label="Undo"
           >
