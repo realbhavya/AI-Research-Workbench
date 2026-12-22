@@ -150,6 +150,25 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
+  setLink: (
+    modelId: string,
+    payload: { layer: string; scale?: number; prune?: number; cut?: boolean; bypass?: boolean; run_eval?: boolean }
+  ) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/surgery/link`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  insertLayer: (modelId: string, payload: { before: string; run_eval?: boolean }) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/surgery/layer/insert`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  removeLayer: (modelId: string, payload: { name: string; run_eval?: boolean }) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/surgery/layer/remove`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   editEdge: (
     modelId: string,
     payload: {

@@ -83,9 +83,19 @@ export interface Zoom0Node {
   has_steering?: boolean;
   steering_alpha?: number | null;
   precision?: PrecisionMode;
+  inserted: boolean;
+}
+
+/** How the weights on the arrow into a layer are applied. */
+export interface LinkState {
+  scale: number;
+  prune: number;
+  cut: boolean;
+  bypass: boolean;
 }
 
 export interface Zoom0Edge {
+  link?: LinkState | null;
   id?: string;
   source: string;
   target: string;

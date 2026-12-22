@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.engine.links import DEFAULT_LINK, add_inserted, link_hook, order_layers, pass_through
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import build_toy_model
 
@@ -272,6 +273,8 @@ class ModelSession:
         self.local_files_only = local_files_only
 
         self.tokenizer: Any = None
+        self.links: Dict[str, Dict[str, Any]] = {}      # layer -> how its incoming arrow is applied
+        self.inserts: List[Dict[str, Any]] = []         # layers added on an arrow
         self.base_model, self.meta = self._load_base_model()
         self.base_model = self.base_model.to("cpu").eval()
         self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
@@ -315,7 +318,7 @@ class ModelSession:
         self.orig_out_map = {}
         self.orig_in_map = {}
         for name in self.layer_names:
-            in_d, out_d = get_layer_dims(get_module(self.base_model, name))
+            in_d, out_d = get_layer_dims(self._reference_module(name))
             self.orig_in_map[name] = list(range(in_d))
             self.orig_out_map[name] = list(range(out_d))
 
@@ -388,11 +391,19 @@ class ModelSession:
         }
 
     def _discover_layers(self, model: nn.Module) -> List[str]:
-        return [
+        names = [
             name
             for name, mod in model.named_modules()
             if name and is_inspectable_layer(mod)
         ]
+        return order_layers(names, self.inserts)
+
+    def _reference_module(self, name: str) -> nn.Module:
+        """The untouched version of a layer; an added layer started as a pass-through."""
+        for ins in self.inserts:
+            if ins["name"] == name:
+                return pass_through(ins["dim"])
+        return get_module(self.base_model, name)
 
     def _infer_paired_layers_for(self, model: nn.Module) -> Dict[str, str]:
         pairs: Dict[str, str] = {}
@@ -459,6 +470,17 @@ class ModelSession:
         for conn in self.extra_connections:
             src_conns.setdefault(conn["source_layer"], []).append(conn)
             dst_conns.setdefault(conn["target_layer"], []).append(conn)
+
+        # Arrow controls run first, so skips, steering and mutes apply to their result.
+        for name, link in self.links.items():
+            if name in self.layer_names:
+                self._hooks.append(get_module(self.active_model, name).register_forward_hook(link_hook(link)))
+
+        for ins in self.inserts:
+            def _feed(_m: nn.Module, inp: Any, _name: str = ins["name"]) -> Any:
+                return (self.active_model.get_submodule(_name)(inp[0]),) + inp[1:]
+
+            self._hooks.append(get_module(self.active_model, ins["before"]).register_forward_pre_hook(_feed))
 
         for name in self.layer_names:
             mask = self.soft_masks.get(name)
@@ -607,7 +629,7 @@ class ModelSession:
                 new_val = float(layer_mutes.pop(key))
             else:
                 try:
-                    base_mod = get_module(self.base_model, layer)
+                    base_mod = self._reference_module(layer)
                     orig_o = self.orig_out_map[layer][out_idx]
                     orig_i = self.orig_in_map[layer][in_idx]
                     new_val = float(get_canonical_weight(base_mod)[orig_o, orig_i].item())
@@ -695,6 +717,91 @@ class ModelSession:
         self.script_lines.append(f"session.remove_skip_connection({connection_id!r})")
         return {"removed": removed, "extra_connections": self.extra_connections}
 
+    # -------------------- Arrow Controls & Added Layers --------------------
+
+    def set_link(
+        self,
+        layer: str,
+        scale: Optional[float] = None,
+        prune: Optional[float] = None,
+        cut: Optional[bool] = None,
+        bypass: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Controls the arrow into `layer`. Arguments left as None keep their value."""
+        if layer not in self.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        link = dict(self.links.get(layer, DEFAULT_LINK))
+        if scale is not None:
+            if not -5.0 <= float(scale) <= 5.0:
+                raise ValueError("scale must be between -5 and 5.")
+            link["scale"] = float(scale)
+        if prune is not None:
+            if not 0.0 <= float(prune) <= 1.0:
+                raise ValueError("prune is a fraction between 0 and 1.")
+            link["prune"] = float(prune)
+        if cut is not None:
+            link["cut"] = bool(cut)
+        if bypass is not None:
+            link["bypass"] = bool(bypass)
+        if link == DEFAULT_LINK:
+            self.links.pop(layer, None)
+        else:
+            self.links[layer] = link
+        self._install_hooks()
+        args = ", ".join(f"{k}={v!r}" for k, v in link.items())
+        self.script_lines.append(f"session.set_link({layer!r}, {args})")
+        return {"layer": layer, "link": link}
+
+    def insert_layer(self, before: str, name: Optional[str] = None) -> Dict[str, Any]:
+        """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""
+        if before not in self.layer_names:
+            raise KeyError(f"Layer '{before}' not found.")
+        taken = {n for n, _ in self.active_model.named_modules()}
+        if name is None:
+            name = next(f"new{i}" for i in range(1, 1000) if f"new{i}" not in taken)
+        validate_name(name, "layer name")
+        if name in taken or "." in name or hasattr(self.active_model, name):
+            raise ValueError(f"Layer name '{name}' is already used.")
+        dim, _ = get_layer_dims(get_module(self.active_model, before))
+        if dim > 4096:
+            raise ValueError(f"A {dim}x{dim} layer is too large to add.")
+        self._clear_hooks()
+        self.inserts.append({"name": name, "before": before, "dim": dim})
+        add_inserted(self.active_model, self.inserts[-1:])
+        self.orig_in_map[name] = list(range(dim))
+        self.orig_out_map[name] = list(range(dim))
+        self._refresh_layers()
+        self.script_lines.append(f"session.insert_layer({before!r}, name={name!r})")
+        return {"inserted": name, "before": before, "size": dim}
+
+    def remove_layer(self, name: str) -> Dict[str, Any]:
+        """Takes out a layer added with insert_layer, along with its edits."""
+        ins = next((i for i in self.inserts if i["name"] == name), None)
+        if ins is None:
+            raise KeyError(f"'{name}' is not an added layer.")
+        if any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
+            raise ValueError(f"Remove the skip wires on '{name}' first.")
+        if any(name in (s["layer"], s["next_layer"]) for s in self.slices):
+            raise ValueError(f"'{name}' is part of a physical slice; undo the slice first.")
+        self._clear_hooks()
+        self.inserts.remove(ins)
+        for other in self.inserts:
+            if other["before"] == name:
+                other["before"] = ins["before"]
+        del self.active_model._modules[name]
+        for store in (self.links, self.soft_masks, self.dormancy_meta, self.edge_soft_mutes,
+                      self.steering_vectors, self.precision_map, self._fp32_weight_backups,
+                      self.orig_in_map, self.orig_out_map):
+            store.pop(name, None)
+        self._refresh_layers()
+        self.script_lines.append(f"session.remove_layer({name!r})")
+        return {"removed": name}
+
+    def _refresh_layers(self) -> None:
+        self.layer_names = self._discover_layers(self.active_model)
+        self.paired_next = self._infer_paired_layers_for(self.active_model)
+        self._install_hooks()
+
     # -------------------- Manual Dormancy & Physical Slicing --------------------
 
     def apply_dormancy(
@@ -713,7 +820,7 @@ class ModelSession:
             self._fp32_weight_backups.pop(layer, None)
             self.precision_map.pop(layer, None)
         try:
-            base_mod = get_module(self.base_model, layer)
+            base_mod = self._reference_module(layer)
         except (AttributeError, KeyError, IndexError):
             base_mod = mod
         in_d, out_d = get_layer_dims(mod)
@@ -915,7 +1022,7 @@ class ModelSession:
     # -------------------- Branches & Presets --------------------
 
     def _compute_post_slice_baseline(self) -> nn.Module:
-        model = copy.deepcopy(self.base_model).to("cpu").eval()
+        model = add_inserted(copy.deepcopy(self.base_model).to("cpu").eval(), self.inserts)
         for sl in self.slices:
             _apply_physical_slice_pair(model, sl["layer"], sl["next_layer"], sl["keep"])
         return model
@@ -1077,6 +1184,8 @@ class ModelSession:
             "model_id": self.model_id,
             "model_key": self.model_key,
             "slices": self.slices,
+            "links": self.links,
+            "inserts": self.inserts,
             "extra_connections": self.extra_connections,
             "dormancy_meta": self.dormancy_meta,
             "edge_soft_mutes": self.edge_soft_mutes,
@@ -1130,6 +1239,9 @@ class ModelSession:
         else:
             rebuilt = copy.deepcopy(self.base_model).to("cpu").eval()
         self.arch_source = arch_src
+        self.inserts = copy.deepcopy(meta.get("inserts", []))
+        self.links = copy.deepcopy(meta.get("links", {}))
+        add_inserted(rebuilt, self.inserts)
         self.layer_names = self._discover_layers(rebuilt)
         self.paired_next = self._infer_paired_layers_for(rebuilt)
         self.slices = copy.deepcopy(meta.get("slices", []))
@@ -1221,7 +1333,7 @@ class ModelSession:
                 mod = get_module(self.active_model, name)
                 in_d, out_d = get_layer_dims(mod)
                 try:
-                    base_mod = get_module(self.base_model, name)
+                    base_mod = self._reference_module(name)
                     _, base_out_d = get_layer_dims(base_mod)
                 except (AttributeError, KeyError, IndexError):
                     base_out_d = out_d
@@ -1257,12 +1369,13 @@ class ModelSession:
                         "soft_muted_edges": len(self.edge_soft_mutes.get(name, {})),
                         "active_neurons": active_neurons,
                         "paired_next_layer": self.paired_next.get(name),
+                        "inserted": any(ins["name"] == name for ins in self.inserts),
                         "precision": self.precision_map.get(name, "FP32"),
                     }
                 )
                 if idx > 0:
                     edges.append(
-                        {"source": self.layer_names[idx - 1], "target": name, "kind": "base"}
+                        {"source": self.layer_names[idx - 1], "target": name, "kind": "base", "link": self.links.get(name)}
                     )
             for conn in self.extra_connections:
                 edges.append(

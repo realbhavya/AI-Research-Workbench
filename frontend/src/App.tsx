@@ -967,6 +967,11 @@ export default function App() {
             onLoadDemo={handleLoadDemo}
             onSetSkip={(src, dst, sMode, alpha, cid) => handleAddSkip(src, dst, sMode, alpha, true, cid)}
             onRemoveSkip={(cid) => handleRemoveSkip(cid, true)}
+            onModelChanged={(diff) => {
+              if (diff) setEvalDiff(diff);
+              refreshModels().catch(() => {});
+              refreshActiveModel(activeModelId);
+            }}
             notify={notify}
           />
         ) : mode === "tracer" ? (

@@ -13,7 +13,11 @@ import ReactFlow, {
 } from "reactflow";
 import { api, type InferResponse } from "../api";
 import { useInteractiveGraph } from "./flowHooks";
+import { ArrowPanel, type ModelChange } from "./ArrowPanel";
+import { edgeTypes } from "./MultiModelCanvas";
 import type {
+  EvalDiffResponse,
+  LinkState,
   SelectedCell,
   SkipMode,
   Zoom0Response,
@@ -42,6 +46,7 @@ interface Props {
   onLoadDemo: () => void;
   onSetSkip: (src: string, dst: string, mode: SkipMode, alpha: number, cid?: string) => void;
   onRemoveSkip: (cid: string) => void;
+  onModelChanged: (diff?: EvalDiffResponse) => void;
   notify: (msg: string, isError?: boolean) => void;
 }
 
@@ -70,7 +75,7 @@ function layoutLayers(ids: string[]): { x: number; y: number }[] {
       row += 1;
       col = 0;
     }
-    return { x: 80 + col++ * 260, y: 90 + row * 190 };
+    return { x: 80 + col++ * 290, y: 90 + row * 190 };
   });
 }
 
@@ -114,6 +119,16 @@ const SkipEditor: React.FC<{
   );
 };
 
+/** Short note on an arrow that has been changed. */
+function linkBadge(link?: LinkState | null): string | undefined {
+  if (!link) return undefined;
+  if (link.bypass) return "bypass";
+  if (link.cut) return "cut";
+  return [link.scale !== 1 && `×${link.scale}`, link.prune > 0 && `−${Math.round(link.prune * 100)}%`]
+    .filter(Boolean)
+    .join(" ");
+}
+
 const Graph: React.FC<{
   nodes: Node[];
   edges: Edge[];
@@ -122,13 +137,15 @@ const Graph: React.FC<{
   onOpen: (id: string) => void;
   onSetSkip: Props["onSetSkip"];
   onRemoveSkip: Props["onRemoveSkip"];
-}> = ({ nodes, edges, outSizes, onSelect, onOpen, onSetSkip, onRemoveSkip }) => {
+  renderPanel: (source: string, target: string, close: () => void) => React.ReactNode;
+}> = ({ nodes, edges, outSizes, onSelect, onOpen, onSetSkip, onRemoveSkip, renderPanel }) => {
   const flow = useInteractiveGraph(nodes, edges);
   const wrap = useRef<HTMLDivElement>(null);
   const [dragFrom, setDragFrom] = useState<OnConnectStartParams | null>(null);
   const [editing, setEditing] = useState<{ id?: string; source: string; target: string } | null>(null);
   const [popAt, setPopAt] = useState({ x: 0, y: 0 });
   const [tip, setTip] = useState<{ text: string; x: number; y: number } | null>(null);
+  const [arrow, setArrow] = useState<{ source: string; target: string } | null>(null);
 
   const order = (id: string | null) => nodes.findIndex((n) => n.id === id);
   // A skip wire only runs forwards, from an earlier layer to a later one.
@@ -161,6 +178,7 @@ const Graph: React.FC<{
             : flow.nodes
         }
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         deleteKeyCode={["Delete", "Backspace"]}
         fitView
         fitViewOptions={{ maxZoom: 1.2 }}
@@ -185,11 +203,15 @@ const Graph: React.FC<{
           setTip(null);
           setPopAt(at(e, 240));
           setEditing(edge.data?.skip ? { id: edge.id, source: edge.source, target: edge.target } : null);
+          setArrow(edge.data?.skip ? null : { source: edge.source, target: edge.target });
         }}
         onEdgeMouseEnter={(e, edge) => setTip({ text: edge.data?.tip ?? "", ...at(e, 260) })}
         onEdgeMouseLeave={() => setTip(null)}
         onEdgesDelete={(gone) => gone.forEach((e) => e.data?.skip && onRemoveSkip(e.id))}
-        onPaneClick={() => setEditing(null)}
+        onPaneClick={() => {
+          setEditing(null);
+          setArrow(null);
+        }}
         onNodeClick={(_, node) => onSelect(node.id)}
         onNodeDoubleClick={(_, node) => onOpen(node.id)}
       >
@@ -197,6 +219,10 @@ const Graph: React.FC<{
         <Controls />
         {nodes.length > 8 && <MiniMap pannable zoomable />}
       </ReactFlow>
+      <div className="canvas-hint dim">
+        Click an arrow for its wiring · + adds a layer · drag from a top dot for a skip wire
+      </div>
+      {arrow && renderPanel(arrow.source, arrow.target, () => setArrow(null))}
       {tip && !editing && (
         <div className="wire-tip" style={{ left: tip.x + 12, top: tip.y + 12 }}>{tip.text}</div>
       )}
@@ -380,10 +406,20 @@ export const SingleModelCanvas: React.FC<Props> = ({
   onLoadDemo,
   onSetSkip,
   onRemoveSkip,
+  onModelChanged,
   notify,
 }) => {
   const [infer, setInfer] = useState<InferResponse | null>(null);
   useEffect(() => setInfer(null), [modelId]);
+
+  const change: ModelChange = async (run, done) => {
+    try {
+      onModelChanged((await run()).impact_diff);
+      notify(done);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
 
   const rfData = useMemo<{ nodes: Node[]; edges: Edge[] }>(() => {
     if (!zoom0) return { nodes: [], edges: [] };
@@ -405,6 +441,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
               <div className="wf-node-header">
                 <strong className="mono">{n.id.replace(/^.*\.(?=[^.]+\.[^.]+$)/, "")}</strong>
                 <span className={`badge ${n.is_sliced ? "purple" : "blue"}`} title="Layer type">{n.type}</span>
+                {n.inserted && <span className="badge green" title="Added on an arrow. Click a neighbouring arrow to remove it.">added</span>}
               </div>
               <div className="wf-node-body">
                 <div className="dim mono" title="Inputs → neurons in this layer">
@@ -470,6 +507,11 @@ export const SingleModelCanvas: React.FC<Props> = ({
         id: e.id || `e_${i}_${e.source}_${e.target}`,
         deletable: isExtra,
         data: {
+          badge: isExtra ? undefined : linkBadge(e.link),
+          onInsert:
+            isExtra || !modelId
+              ? undefined
+              : () => change(() => api.insertLayer(modelId, { before: e.target, run_eval: true }), `Added a layer before ${e.target}.`),
           skip: isExtra ? { id: e.id, mode: e.kind.replace("extra_", "") as SkipMode, alpha: e.alpha ?? 0 } : undefined,
           tip:
             `${size.toLocaleString()} numbers from ${e.source} → ${e.target}` +
@@ -478,7 +520,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
               : " · run an input to see values") +
             (isExtra ? " · click to edit" : ""),
         },
-        type: isExtra ? "smoothstep" : "default",
+        type: isExtra ? "smoothstep" : "plus",
         source: e.source,
         target: e.target,
         sourceHandle: isExtra ? "skip-out" : "out",
@@ -489,7 +531,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
         style: {
           stroke: strokeColor,
           strokeWidth: infer && !isExtra ? 1.2 + fired(e.source) * 3.5 : isExtra || isActiveEdge ? 2.2 : 1.6,
-          strokeDasharray: isExtra ? "5 4" : undefined,
+          strokeDasharray: isExtra ? "5 4" : e.link?.cut ? "2 6" : undefined,
         },
       };
     });
@@ -575,13 +617,25 @@ export const SingleModelCanvas: React.FC<Props> = ({
             <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} notify={notify} />
             <div className="graph-area">
               <Graph
-                key={modelId}
+                key={`${modelId}:${zoom0.nodes.map((n) => n.id).join()}`} // a new layout when layers are added or removed
                 nodes={rfData.nodes}
                 edges={rfData.edges}
                 onSelect={onSelectLayer}
                 outSizes={Object.fromEntries(zoom0.nodes.map((n) => [n.id, n.out_features]))}
                 onSetSkip={onSetSkip}
                 onRemoveSkip={onRemoveSkip}
+                renderPanel={(source, target, close) => (
+                  <ArrowPanel
+                    key={`${source}>${target}`}
+                    modelId={modelId}
+                    source={source}
+                    target={target}
+                    zoom0={zoom0}
+                    output={infer?.outputs[0] ? `${JSON.stringify(infer.outputs[0].label).slice(1, -1)} · ${(infer.outputs[0].prob * 100).toFixed(1)}%` : null}
+                    change={change}
+                    onClose={close}
+                  />
+                )}
                 onOpen={(id) => {
                   onSelectLayer(id);
                   onZoomChange(1);

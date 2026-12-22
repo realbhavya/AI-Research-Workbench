@@ -67,6 +67,9 @@ from app.schemas import (
     TraceRequest,
     WeightEditRequest,
     InferRequest,
+    InsertLayerRequest,
+    LinkRequest,
+    RemoveLayerRequest,
 )
 
 WORKSPACE_DIR = Path(os.environ.get("WB_WORKSPACE") or Path(__file__).resolve().parents[2] / "workspace")
@@ -275,6 +278,34 @@ def remove_skip(model_id: str, req: RemoveSkipConnectionRequest):
         raise HTTPException(
             status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
         )
+
+
+def _change(model_id: str, run_eval: bool, change):
+    """One undoable change to a model, with the optional before/after eval."""
+    try:
+        session = registry.get(model_id)
+        with undoable(session):
+            result = change(session)
+        if run_eval:
+            result["impact_diff"] = run_eval_diff(session)
+        return result
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/surgery/link")
+def set_link(model_id: str, req: LinkRequest):
+    return _change(model_id, req.run_eval, lambda s: s.set_link(req.layer, req.scale, req.prune, req.cut, req.bypass))
+
+
+@app.post("/models/{model_id}/surgery/layer/insert")
+def insert_layer(model_id: str, req: InsertLayerRequest):
+    return _change(model_id, req.run_eval, lambda s: s.insert_layer(req.before))
+
+
+@app.post("/models/{model_id}/surgery/layer/remove")
+def remove_layer(model_id: str, req: RemoveLayerRequest):
+    return _change(model_id, req.run_eval, lambda s: s.remove_layer(req.name))
 
 
 @app.post("/models/{model_id}/surgery/dormancy")

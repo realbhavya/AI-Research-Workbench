@@ -194,5 +194,84 @@ post("/graphs", graph_id="nv", nodes=nodes, edges=edges)
 seen = post("/graphs/nv/run", inputs={"i": [1.0, 0.0]})["node_outputs"]
 assert set(seen) == {"i", "m", "o"} and seen["m"]["shape"] == [1, 1] and len(seen["i"]["values"]) == 2, seen
 
+# -------- arrow controls and added layers --------
+def logits(sess):
+    with torch.no_grad():
+        return sess.active_model(X)
+
+s = load("ln")
+base = logits(s)
+# an added layer changes nothing, and is a real layer in execution order
+post("/models/ln/surgery/layer/insert", before="fc2")
+assert s.layer_names == ["fc1", "new1", "fc2", "fc3"] and torch.allclose(logits(s), base)
+post("/models/ln/surgery/edit", layer="new1", param="weight", index=[0, 0], value=3.0)
+with_new = logits(s)
+assert not torch.allclose(with_new, base)
+# strength, prune, cut and bypass act on the arrow, without touching stored weights
+w = s.active_model.fc2.weight.clone()
+post("/models/ln/surgery/link", layer="fc2", scale=0.5)
+post("/models/ln/surgery/link", layer="fc2", prune=0.5)
+assert not torch.allclose(logits(s), with_new) and torch.equal(s.active_model.fc2.weight, w)
+linked = logits(s)
+assert s.links["fc2"] == {"scale": 0.5, "prune": 0.5, "cut": False, "bypass": False}
+post("/models/ln/surgery/link", layer="fc2", cut=True)
+assert torch.allclose(logits(s), logits(s)[0].expand(4, 1)), "cut arrow still carries the input"
+post("/models/ln/undo")
+assert torch.allclose(logits(s), linked)
+post("/models/ln/surgery/link", layer="fc2", bypass=True)
+assert not torch.allclose(logits(s), linked)
+post("/models/ln/surgery/link", layer="fc2", scale=1.0, prune=0.0, cut=False, bypass=False)
+assert not s.links and torch.allclose(logits(s), with_new)
+post("/models/ln/surgery/link", status=400, layer="fc2", prune=2.0)
+post("/models/ln/surgery/link", layer="fc3", scale=2.0, prune=0.25)
+want = logits(s)
+# the other views and the eval still work with an added layer
+for url in ("/models/ln/graph?zoom=0", "/models/ln/graph?zoom=2&node=new1"):
+    assert c.get(url).status_code == 200, url
+post("/models/ln/surgery/dormancy", layer="new1", mode="hard_zero", indices=[1])
+post("/models/ln/surgery/dormancy", layer="new1", mode="active", indices=[1])
+assert torch.allclose(logits(s), want), "restoring an added layer's neuron failed"
+post("/models/ln/trace/run")
+post("/models/ln/eval")
+# saved branches bring the layer and the arrow settings back
+post("/models/ln/branches/commit", name="arrows")
+post("/models/ln/branches/checkout", name="main")
+assert s.layer_names == ["fc1", "fc2", "fc3"] and torch.allclose(logits(s), base)
+post("/models/ln/branches/checkout", name="arrows")
+assert s.layer_names == ["fc1", "new1", "fc2", "fc3"] and torch.allclose(logits(s), want)
+# export behaves like the live model
+export_matches("ln")
+# the log replays on a fresh model
+replay = load("ln2")
+res = post("/models/ln2/script/run", script="\n".join(s.script_lines))
+assert torch.allclose(logits(replay), want), res
+post("/models/ln/surgery/layer/remove", name="new1")
+assert s.layer_names == ["fc1", "fc2", "fc3"]
+post("/models/ln/surgery/layer/remove", status=400, name="fc1")
+
+# -------- the same on a causal LM (tiny GPT-2 from above), including its export --------
+s = registry.sessions["t"]
+def lm_logits():
+    with torch.no_grad():
+        return s.active_model(ids).logits
+target = "transformer.h.1.attn.c_attn"
+before = lm_logits()
+post("/models/t/surgery/layer/insert", before=target)
+assert torch.allclose(lm_logits(), before, atol=1e-6), "added layer changed a causal LM"
+post("/models/t/surgery/link", layer=target, scale=1.5, prune=0.3)
+post("/models/t/surgery/link", layer="transformer.h.0.mlp.c_proj", cut=True)
+assert not torch.allclose(lm_logits(), before)
+path = Path(post("/models/t/export", export_name="tinylinks")["path"])
+code = (path / "infer.py").read_text(encoding="utf-8") + f"\nwith torch.no_grad():\n    torch.save(model(torch.tensor({ids.tolist()})).logits, 'out.pt')\n"
+(path / "check.py").write_text(code, encoding="utf-8")
+q = subprocess.run([sys.executable, "check.py"], cwd=path, capture_output=True, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+assert q.returncode == 0, q.stderr[-800:]
+assert torch.allclose(torch.load(path / "out.pt"), lm_logits(), atol=1e-5), "causal LM export differs"
+post("/models/t/branches/commit", name="lmarrows")
+want = lm_logits()
+post("/models/t/branches/checkout", name="main")
+post("/models/t/branches/checkout", name="lmarrows")
+assert torch.allclose(lm_logits(), want, atol=1e-6), "causal LM branch differs"
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

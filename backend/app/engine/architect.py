@@ -96,6 +96,9 @@ ALLOWED_SCRIPT_METHODS = {
     "edit_edge",
     "add_skip_connection",
     "remove_skip_connection",
+    "set_link",
+    "insert_layer",
+    "remove_layer",
     "apply_dormancy",
     "set_steering_vector",
     "remove_steering_vector",
@@ -872,6 +875,8 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
         "extra_connections": copy.deepcopy(session.extra_connections),
         "extra_conn_weights": {k: v.clone() for k, v in session.extra_conn_weights.items()},
         "slices": copy.deepcopy(session.slices),
+        "links": copy.deepcopy(session.links),
+        "inserts": copy.deepcopy(session.inserts),
         "steering_vectors": {
             k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
             for k, v in session.steering_vectors.items()
@@ -896,6 +901,8 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.extra_connections = copy.deepcopy(snap["extra_connections"])
     session.extra_conn_weights = {k: v.clone() for k, v in snap["extra_conn_weights"].items()}
     session.slices = copy.deepcopy(snap["slices"])
+    session.links = copy.deepcopy(snap["links"])
+    session.inserts = copy.deepcopy(snap["inserts"])
     session.steering_vectors = {
         k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
         for k, v in snap["steering_vectors"].items()
@@ -952,6 +959,8 @@ def apply_architecture_code(
         raise ValueError(
             "Full nn.Module rewiring is supported on flat/toy models. For Hugging Face checkpoints, use Surgery Script, Skip Connections, or Precision toggling."
         )
+    if session.inserts:
+        raise ValueError("Remove the layers added on arrows before applying new architecture code.")
 
     validation = dry_run_validate(
         session,
@@ -1022,6 +1031,7 @@ def apply_architecture_code(
         session.precision_map.clear()
         session._fp32_weight_backups.clear()
         session.slices.clear()
+        session.links = {k: v for k, v in session.links.items() if k in session.layer_names}
         session.arch_source = code
         session.arch_history.append(snap)
         if len(session.arch_history) > 10:
@@ -1061,6 +1071,8 @@ def apply_architecture_code(
 def revert_architecture(session: ModelSession, to_base: bool = False) -> Dict[str, Any]:
     if to_base:
         session._clear_hooks()
+        session.inserts.clear()
+        session.links.clear()
         session.active_model = copy.deepcopy(session.base_model).to(session.device).eval()
         session.layer_names = session._discover_layers(session.active_model)
         session.paired_next = session._infer_paired_layers()
@@ -1366,6 +1378,8 @@ def export_standalone_package(
             for k, v in session.steering_vectors.items()
         },
         "extra_connections": copy.deepcopy(session.extra_connections),
+        "links": copy.deepcopy(session.links),
+        "inserts": copy.deepcopy(session.inserts),
         "total_params": sum(p.numel() for p in session.active_model.parameters()),
     }
     (pkg_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -1397,6 +1411,11 @@ def export_standalone_package(
         "else:",
         '    state = torch.load(str(weights_path), map_location="cpu")',
         "",
+        "# Layers added on arrows.",
+        'inserts = cfg.get("inserts", [])',
+        "for ins in inserts:",
+        '    model.add_module(ins["name"], torch.nn.Linear(ins["dim"], ins["dim"]))',
+        "",
         "# Physically sliced layers are smaller than a freshly built model: resize them first.",
         "for name, mod in model.named_modules():",
         '    weight = state.get(f"{name}.weight")',
@@ -1416,6 +1435,22 @@ def export_standalone_package(
         'conns = cfg.get("extra_connections", [])',
         'skip_weights = torch.load(HERE / "skips.pt", map_location="cpu") if (HERE / "skips.pt").exists() else {}',
         "skip_buf = {}",
+        "",
+        "def link_hook(link):",
+        "    def hook(m, inp, _out):",
+        '        w = m.weight.T if m.__class__.__name__ == "Conv1D" else m.weight',
+        '        bias = None if link["bypass"] else getattr(m, "bias", None)',
+        '        if link["bypass"]:',
+        "            w = torch.eye(w.shape[0], w.shape[1])",
+        '        elif link["cut"]:',
+        "            w = w * 0",
+        "        else:",
+        '            k = int(link["prune"] * w.numel())',
+        "            if k > 0:",
+        "                w = w * (w.abs() > w.abs().flatten().kthvalue(k).values)",
+        '            w = w * link["scale"]',
+        "        return F.linear(inp[0], w, bias)",
+        "    return hook",
         "",
         "def make_hook(layer):",
         "    def hook(_m, _inp, out):",
@@ -1449,6 +1484,12 @@ def export_standalone_package(
         'involved = set(cfg.get("soft_masks", {})) | set(cfg.get("steering_vectors", {}))',
         'involved |= {c[k] for c in conns for k in ("source_layer", "target_layer")}',
         "modules = dict(model.named_modules())",
+        "# Same order as the workbench: arrow controls, then added layers, then skips and mutes.",
+        'for layer, link in cfg.get("links", {}).items():',
+        "    modules[layer].register_forward_hook(link_hook(link))",
+        "for ins in inserts:",
+        '    modules[ins["before"]].register_forward_pre_hook(',
+        '        lambda _m, inp, n=ins["name"]: (modules[n](inp[0]),) + inp[1:])',
         "for layer in involved & set(modules):",
         "    modules[layer].register_forward_hook(make_hook(layer))",
         "",

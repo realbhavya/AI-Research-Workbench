@@ -1,0 +1,60 @@
+"""Per-arrow controls and layers inserted on an arrow.
+
+A "link" belongs to the layer an arrow points into. It changes how that layer's weights are
+applied at run time, so the stored weights are never touched and Reset always works.
+"""
+from typing import Any, Dict, List
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DEFAULT_LINK = {"scale": 1.0, "prune": 0.0, "cut": False, "bypass": False}
+
+
+def effective_weight(w: torch.Tensor, link: Dict[str, Any]) -> torch.Tensor:
+    """w is (out, in). Returns the weight the layer should behave as if it had."""
+    if link["bypass"]:
+        return torch.eye(w.shape[0], w.shape[1], dtype=w.dtype, device=w.device)
+    if link["cut"]:
+        return w * 0
+    k = int(link["prune"] * w.numel())
+    if k > 0:
+        threshold = w.detach().abs().flatten().float().kthvalue(k).values
+        w = w * (w.detach().abs().float() > threshold)
+    return w * link["scale"]
+
+
+def link_hook(link: Dict[str, Any]):
+    def _hook(mod: nn.Module, inp: Any, _out: Any) -> torch.Tensor:
+        conv1d = mod.__class__.__name__ == "Conv1D"
+        w = mod.weight.T if conv1d else mod.weight
+        bias = None if link["bypass"] else getattr(mod, "bias", None)
+        return F.linear(inp[0], effective_weight(w, link), bias)
+
+    return _hook
+
+
+def pass_through(dim: int) -> nn.Linear:
+    layer = nn.Linear(dim, dim)
+    with torch.no_grad():
+        layer.weight.copy_(torch.eye(dim))
+        layer.bias.zero_()
+    return layer
+
+
+def add_inserted(model: nn.Module, inserts: List[Dict[str, Any]]) -> nn.Module:
+    """Gives a freshly built model the same added layers the session has."""
+    ref = next(model.parameters())
+    for ins in inserts:
+        model.add_module(ins["name"], pass_through(ins["dim"]).to(ref.device, ref.dtype).eval())
+    return model
+
+
+def order_layers(names: List[str], inserts: List[Dict[str, Any]]) -> List[str]:
+    """Added modules are registered last; list each just before the layer it feeds."""
+    for ins in inserts:
+        if ins["name"] in names and ins["before"] in names:
+            names.remove(ins["name"])
+            names.insert(names.index(ins["before"]), ins["name"])
+    return names

@@ -253,3 +253,22 @@ class ExportPackageRequest(BaseModel):
 class InferRequest(BaseModel):
     values: Optional[List[float]] = Field(None, max_length=4096)
     prompt: Optional[str] = Field(None, max_length=4000)
+
+
+class LinkRequest(BaseModel):
+    layer: str
+    scale: Optional[float] = None
+    prune: Optional[float] = None
+    cut: Optional[bool] = None
+    bypass: Optional[bool] = None
+    run_eval: bool = False
+
+
+class InsertLayerRequest(BaseModel):
+    before: str
+    run_eval: bool = False
+
+
+class RemoveLayerRequest(BaseModel):
+    name: str
+    run_eval: bool = False

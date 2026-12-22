@@ -102,6 +102,7 @@ const PlusEdge: React.FC<EdgeProps> = (p) => {
       <EdgeLabelRenderer>
         <div className="edge-plus nodrag nopan" style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px)` }}>
           {p.data?.feedback && <span className="badge amber">feedback</span>}
+          {p.data?.badge && <span className="badge amber">{p.data.badge}</span>}
           {p.data?.onInsert && (
             <button title="Insert a node here" aria-label="Insert a node on this arrow"
               onClick={(e) => p.data.onInsert(p.id, { x, y }, e)}>
@@ -113,7 +114,7 @@ const PlusEdge: React.FC<EdgeProps> = (p) => {
     </>
   );
 };
-const edgeTypes = { plus: PlusEdge };
+export const edgeTypes = { plus: PlusEdge };
 
 const DagGraph: React.FC<{
   nodes: Node[];

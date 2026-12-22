@@ -1671,3 +1671,17 @@ aside.pane {
 .edge-plus button:hover, .edge-plus button:focus-visible { opacity: 1; background: var(--accent); }
 .add-menu { width: 190px; max-height: 225px; overflow-y: auto; }
 .node-value { color: var(--green); max-width: 170px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* Model tab: the panel you get by clicking an arrow */
+.canvas-hint { position: absolute; top: 6px; left: 10px; z-index: 5; font-size: 11px; pointer-events: none; }
+.arrow-panel {
+  position: absolute; top: 8px; right: 8px; bottom: 8px; z-index: 15; width: min(330px, calc(100% - 16px));
+  overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  background: var(--bg-panel-elevated); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card); box-shadow: var(--shadow-node);
+}
+.arrow-section { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+.arrow-slider { display: grid; grid-template-columns: 78px 1fr 46px; gap: 6px; align-items: center; }
+.wiring { flex-shrink: 0; }
+.wiring .wire { cursor: pointer; }
+.wiring text { fill: currentColor; font-size: 9px; opacity: 0.7; }
