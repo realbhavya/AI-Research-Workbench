@@ -1,11 +1,17 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactFlow, {
   Background,
   Controls,
+  Handle,
   MarkerType,
+  MiniMap,
+  Position,
   type Edge,
   type Node,
+  type NodeProps,
 } from "reactflow";
+import { api, type InferResponse } from "../api";
+import { useInteractiveGraph } from "./flowHooks";
 import type {
   SelectedCell,
   Zoom0Response,
@@ -31,7 +37,144 @@ interface Props {
   onSelectCell: (cell: SelectedCell) => void;
   onRefresh: () => void;
   onJumpToCode?: (layer: string) => void;
+  onLoadDemo: () => void;
+  notify: (msg: string, isError?: boolean) => void;
 }
+
+// Left/right handles carry the normal flow; the top pair lets skip wires arc over the layers.
+const LayerNode: React.FC<NodeProps<{ label: React.ReactNode }>> = ({ data }) => (
+  <>
+    <Handle type="target" position={Position.Left} id="in" />
+    <Handle type="target" position={Position.Top} id="skip-in" style={{ left: "30%" }} />
+    {data.label}
+    <Handle type="source" position={Position.Top} id="skip-out" style={{ left: "70%" }} />
+    <Handle type="source" position={Position.Right} id="out" />
+  </>
+);
+const nodeTypes = { wf: LayerNode };
+
+/** One row per transformer block; small models stay on a single row. */
+function layoutLayers(ids: string[]): { x: number; y: number }[] {
+  const block = (id: string) => /\.(?:h|layers)\.(\d+)\./.exec(id)?.[1];
+  let row = -1;
+  let col = 0;
+  let current: string | undefined | null = null;
+  return ids.map((id) => {
+    const b = block(id);
+    if (b !== current) {
+      current = b;
+      row += 1;
+      col = 0;
+    }
+    return { x: 80 + col++ * 260, y: 90 + row * 190 };
+  });
+}
+
+const Graph: React.FC<{
+  nodes: Node[];
+  edges: Edge[];
+  onSelect: (id: string) => void;
+  onOpen: (id: string) => void;
+}> = ({ nodes, edges, onSelect, onOpen }) => {
+  const flow = useInteractiveGraph(nodes, edges);
+  return (
+    <ReactFlow
+      {...flow}
+      nodeTypes={nodeTypes}
+      nodesConnectable={false}
+      deleteKeyCode={null}
+      fitView
+      fitViewOptions={{ maxZoom: 1.2 }}
+      minZoom={0.1}
+      onNodeClick={(_, node) => onSelect(node.id)}
+      onNodeDoubleClick={(_, node) => onOpen(node.id)}
+    >
+      <Background color="var(--canvas-dot)" gap={22} size={1.25} />
+      <Controls />
+      {nodes.length > 8 && <MiniMap pannable zoomable />}
+    </ReactFlow>
+  );
+};
+
+/** Type an input, see the output, and see which layers fired. */
+const Playground: React.FC<{
+  modelId: string;
+  zoom0: Zoom0Response;
+  result: InferResponse | null;
+  onResult: (r: InferResponse | null) => void;
+  notify: Props["notify"];
+}> = ({ modelId, zoom0, result, onResult, notify }) => {
+  const isText = zoom0.task === "causal_lm";
+  const [text, setText] = useState(() =>
+    isText ? "The capital of France is" : (zoom0.samples[1] ?? zoom0.samples[0])?.values.join(", ") ?? ""
+  );
+  const ran = useRef(result !== null);
+
+  const run = async (input: string) => {
+    try {
+      const body = isText
+        ? { prompt: input }
+        : { values: input.split(/[\s,]+/).filter(Boolean).map(Number) };
+      onResult(await api.infer(modelId, body));
+      ran.current = true;
+    } catch (err) {
+      onResult(null);
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  // After an edit to the model, show the new result for the same input.
+  useEffect(() => {
+    if (ran.current) run(text);
+  }, [zoom0]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <form
+      className="playground"
+      onSubmit={(e) => {
+        e.preventDefault();
+        run(text);
+      }}
+    >
+      <strong>Try an input</strong>
+      {zoom0.samples.length > 0 && (
+        <select
+          className="select mono"
+          style={{ width: 120 }}
+          value=""
+          aria-label="Pick a sample input"
+          onChange={(e) => {
+            const v = zoom0.samples[Number(e.target.value)].values.join(", ");
+            setText(v);
+            run(v);
+          }}
+        >
+          <option value="">samples…</option>
+          {zoom0.samples.map((s, i) => (
+            <option key={i} value={i}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+      )}
+      <input
+        className="input mono playground-input"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        aria-label={isText ? "Prompt" : "Input numbers"}
+        placeholder={isText ? "Type a prompt" : "Numbers separated by commas"}
+      />
+      <button className="btn btn-sm btn-primary" type="submit">
+        Run
+      </button>
+      {result?.outputs.map((o, i) => (
+        <span key={i} className={`badge ${i === 0 ? "green" : ""}`} title={isText ? "Next token and its probability" : "Predicted class and its probability"}>
+          {JSON.stringify(o.label).slice(1, -1)} · {(o.prob * 100).toFixed(1)}%
+        </span>
+      ))}
+    </form>
+  );
+};
 
 function heatColor(val: number, maxAbs: number): string {
   const norm = maxAbs > 1e-8 ? Math.max(-1, Math.min(1, val / maxAbs)) : 0;
@@ -50,6 +193,18 @@ function heatColor(val: number, maxAbs: number): string {
 
 const HeatmapCanvas: React.FC<{ data: Zoom1Response }> = ({ data }) => {
   const ref = useRef<HTMLCanvasElement | null>(null);
+  const [hover, setHover] = useState<string>("Hover a square to see its value.");
+
+  const onMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const r = Math.floor(((e.clientY - box.top) / box.height) * data.heatmap.length);
+    const c = Math.floor(((e.clientX - box.left) / box.width) * (data.heatmap[0]?.length ?? 0));
+    const v = data.heatmap[r]?.[c];
+    if (v === undefined) return;
+    const [rs, cs] = data.tile_stride;
+    const avg = rs > 1 || cs > 1 ? " (average of this tile)" : "";
+    setHover(`out ${r * rs} ← in ${c * cs}: ${v}${avg}`);
+  };
 
   useEffect(() => {
     const canvas = ref.current;
@@ -75,7 +230,12 @@ const HeatmapCanvas: React.FC<{ data: Zoom1Response }> = ({ data }) => {
     }
   }, [data]);
 
-  return <canvas ref={ref} className="heatmap-canvas" />;
+  return (
+    <div style={{ maxWidth: "100%" }}>
+      <canvas ref={ref} className="heatmap-canvas" onMouseMove={onMove} />
+      <div className="dim mono">{hover}</div>
+    </div>
+  );
 };
 
 export const SingleModelCanvas: React.FC<Props> = ({
@@ -96,44 +256,63 @@ export const SingleModelCanvas: React.FC<Props> = ({
   onSelectCell,
   onRefresh,
   onJumpToCode,
+  onLoadDemo,
+  notify,
 }) => {
+  const [infer, setInfer] = useState<InferResponse | null>(null);
+  useEffect(() => setInfer(null), [modelId]);
+
   const rfData = useMemo<{ nodes: Node[]; edges: Edge[] }>(() => {
     if (!zoom0) return { nodes: [], edges: [] };
+    const positions = layoutLayers(zoom0.nodes.map((n) => n.id));
+    const peak = Math.max(1e-8, ...Object.values(infer?.layers ?? {}).map((l) => l.mean_abs));
+    const fired = (id: string) => (infer?.layers[id] ? infer.layers[id].mean_abs / peak : 0);
+
     const nodes: Node[] = zoom0.nodes.map((n, idx) => {
       const isSel = selectedLayer === n.id;
+      const act = infer?.layers[n.id];
       return {
         id: n.id,
-        position: { x: 80 + idx * 240, y: 120 },
+        type: "wf",
+        position: positions[idx],
         data: {
           label: (
             <div className={`wf-node ${n.is_sliced ? "kind-sliced" : "kind-model"}`}>
               <div className="wf-node-header">
-                <strong className="mono">{n.id}</strong>
-                <span className={`badge ${n.is_sliced ? "purple" : "blue"}`}>{n.type}</span>
+                <strong className="mono">{n.id.replace(/^.*\.(?=[^.]+\.[^.]+$)/, "")}</strong>
+                <span className={`badge ${n.is_sliced ? "purple" : "blue"}`} title="Layer type">{n.type}</span>
               </div>
               <div className="wf-node-body">
-                <div className="dim mono">
+                <div className="dim mono" title="Inputs → neurons in this layer">
                   {n.in_features} → {n.out_features}
                   {n.is_sliced ? ` (base ${n.base_out_features})` : ""}
                 </div>
-                <div className="dim">
+                <div className="dim" title="Learned numbers in this layer, and the share that are exactly zero">
                   {n.param_count.toLocaleString()} params · {(n.sparsity * 100).toFixed(1)}% zero
                 </div>
                 <div className="row-wrap" style={{ marginTop: 2 }}>
-                  <span className="badge green">{n.active_neurons} act</span>
+                  <span className="badge green" title="Neurons currently switched on">{n.active_neurons} act</span>
                   {n.soft_muted_neurons > 0 && (
-                    <span className="badge amber">{n.soft_muted_neurons} soft</span>
+                    <span className="badge amber" title="Neurons muted by a reversible mask">{n.soft_muted_neurons} soft</span>
                   )}
                   {n.hard_zero_neurons > 0 && (
-                    <span className="badge red">{n.hard_zero_neurons} zero</span>
+                    <span className="badge red" title="Neurons whose weights are set to zero">{n.hard_zero_neurons} zero</span>
                   )}
                   {n.soft_muted_edges > 0 && (
-                    <span className="badge purple">{n.soft_muted_edges}e mute</span>
+                    <span className="badge purple" title="Single connections muted">{n.soft_muted_edges}e mute</span>
                   )}
                   {n.precision && n.precision !== "FP32" && (
-                    <span className="badge amber">{n.precision}</span>
+                    <span className="badge amber" title="Simulated lower number precision">{n.precision}</span>
                   )}
                 </div>
+                {act && (
+                  <div title={`Average strength ${act.mean_abs} for your input. First neurons: ${act.values.join(", ")}`}>
+                    <div className="dim">fired {act.mean_abs.toFixed(3)}</div>
+                    <div className="bar-track" style={{ flex: "none" }}>
+                      <div className="bar-fill ok" style={{ width: `${fired(n.id) * 100}%` }} />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           ),
@@ -142,7 +321,11 @@ export const SingleModelCanvas: React.FC<Props> = ({
           borderColor: isSel ? "var(--accent)" : n.is_sliced ? "var(--purple)" : "var(--border-strong)",
           borderWidth: isSel ? 1.5 : 1,
           background: isSel ? "var(--node-selected-bg)" : "var(--bg-node)",
-          boxShadow: isSel ? "var(--node-selected-shadow)" : "var(--shadow-node)",
+          boxShadow: act
+            ? `0 0 ${6 + fired(n.id) * 22}px rgba(34, 197, 94, ${0.15 + fired(n.id) * 0.6})`
+            : isSel
+            ? "var(--node-selected-shadow)"
+            : "var(--shadow-node)",
         },
       };
     });
@@ -152,26 +335,30 @@ export const SingleModelCanvas: React.FC<Props> = ({
       const isActiveEdge = selectedLayer === e.source || selectedLayer === e.target;
       const strokeColor = isExtra
         ? "var(--purple)"
+        : infer
+        ? "var(--green)"
         : isActiveEdge
         ? "var(--edge-active)"
         : "var(--edge-stroke)";
       return {
         id: e.id || `e_${i}_${e.source}_${e.target}`,
-        type: "default",
+        type: isExtra ? "smoothstep" : "default",
         source: e.source,
         target: e.target,
+        sourceHandle: isExtra ? "skip-out" : "out",
+        targetHandle: isExtra ? "skip-in" : "in",
         label: isExtra ? `${e.id} (${e.kind.replace("extra_", "")} α=${e.alpha ?? 0})` : undefined,
-        animated: isExtra || isActiveEdge,
-        markerEnd: { type: MarkerType.ArrowClosed, color: strokeColor },
+        animated: isExtra || isActiveEdge || !!infer,
+        markerEnd: { type: MarkerType.ArrowClosed, color: strokeColor, markerUnits: "userSpaceOnUse", width: 18, height: 18 },
         style: {
           stroke: strokeColor,
-          strokeWidth: isExtra ? 2.2 : isActiveEdge ? 2.2 : 1.6,
+          strokeWidth: infer && !isExtra ? 1.2 + fired(e.source) * 3.5 : isExtra || isActiveEdge ? 2.2 : 1.6,
           strokeDasharray: isExtra ? "5 4" : undefined,
         },
       };
     });
     return { nodes, edges };
-  }, [zoom0, selectedLayer]);
+  }, [zoom0, selectedLayer, infer]);
 
   const edgeMap = useMemo(() => {
     const m = new Map<string, Zoom2Response["edges"][number]>();
@@ -184,7 +371,10 @@ export const SingleModelCanvas: React.FC<Props> = ({
   if (!modelId) {
     return (
       <div className="center-stage canvas-transparent" data-tour="canvas" style={{ alignItems: "center", justifyContent: "center" }}>
-        <div className="dim">Load or select a model on the left to inspect its white-box graph.</div>
+        <div className="dim">Load or select a model to see inside it.</div>
+        <button className="btn btn-primary" onClick={onLoadDemo} style={{ marginTop: 10 }}>
+          Load XOR demo
+        </button>
       </div>
     );
   }
@@ -244,51 +434,22 @@ export const SingleModelCanvas: React.FC<Props> = ({
       </div>
 
       <div className="canvas-body">
-        {zoom === 0 && (
-          <ReactFlow
-            nodes={rfData.nodes}
-            edges={rfData.edges}
-            fitView
-            onNodeClick={(_, node) => onSelectLayer(node.id)}
-            onNodeDoubleClick={(_, node) => {
-              onSelectLayer(node.id);
-              onZoomChange(1);
-            }}
-          >
-            <Background color="var(--canvas-dot)" gap={22} size={1.25} />
-            <Controls />
-            <div className="floating-canvas-toolbar" data-tour="canvas-toolbar">
-              <button className="seg-btn active" onClick={() => onZoomChange(0)}>
-                0 · Graph
-              </button>
-              <button
-                className="seg-btn"
-                disabled={!selectedLayer}
-                onClick={() => onZoomChange(1)}
-              >
-                1 · Heatmap
-              </button>
-              <button
-                className="seg-btn"
-                disabled={!selectedLayer}
-                onClick={() => onZoomChange(2)}
-              >
-                2 · Matrix
-              </button>
-              {selectedLayer && onJumpToCode && (
-                <>
-                  <span className="toolbar-sep" />
-                  <button className="btn btn-sm" onClick={() => onJumpToCode(selectedLayer)}>
-                    Code
-                  </button>
-                </>
-              )}
-              <span className="toolbar-sep" />
-              <button className="btn btn-sm" onClick={onRefresh}>
-                Refresh
-              </button>
+        {zoom === 0 && zoom0 && zoom0.model_id === modelId && (
+          <div className="graph-pane">
+            <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} notify={notify} />
+            <div className="graph-area">
+              <Graph
+                key={modelId}
+                nodes={rfData.nodes}
+                edges={rfData.edges}
+                onSelect={onSelectLayer}
+                onOpen={(id) => {
+                  onSelectLayer(id);
+                  onZoomChange(1);
+                }}
+              />
             </div>
-          </ReactFlow>
+          </div>
         )}
 
         {zoom === 1 && zoom1 && (
@@ -445,6 +606,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
                           </span>
                         </th>
                         <td
+                          title="Bias: added to this neuron before activation. Click to edit."
                           className={`matrix-cell ${isBiasSel ? "selected" : ""}`}
                           style={{ color: "var(--accent-text)" }}
                           onClick={() => {
@@ -475,6 +637,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
                           return (
                             <td
                               key={inIdx}
+                              title={`Weight from input ${inIdx} to neuron ${n.index}. Click to edit.`}
                               className={`matrix-cell ${isSel ? "selected" : ""} ${
                                 edge?.is_edge_soft_muted ? "muted" : ""
                               }`}

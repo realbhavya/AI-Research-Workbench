@@ -989,24 +989,41 @@ aside.pane {
 
 /* ---------------- React Flow — n8n Matte-Slate Workflow Nodes ---------------- */
 
-.react-flow__node-default {
+.react-flow__node-default,
+.react-flow__node-input,
+.react-flow__node-output,
+.react-flow__node-wf {
   background: var(--bg-node);
   color: var(--text);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-node);
   font-size: 11px;
   padding: 0;
-  overflow: hidden;
   box-shadow: var(--shadow-node);
-  transition: border-color 0.14s, box-shadow 0.14s, transform 0.12s;
+  /* no transform transition: it makes dragging lag */
+  transition: border-color 0.14s, box-shadow 0.14s, opacity 0.14s;
   width: auto;
   min-width: 192px;
   text-align: left;
 }
 
-.react-flow__node-default:hover {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent-glow), var(--shadow-node);
+.react-flow__node:hover {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--accent-glow), var(--shadow-node) !important;
+}
+.react-flow__node.selected {
+  border-color: var(--accent) !important;
+}
+.react-flow__node.faded,
+.react-flow__edge.faded {
+  opacity: 0.3;
+}
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke-width: 3px !important;
+}
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge.lit .react-flow__edge-path {
+  stroke: var(--edge-active) !important;
 }
 
 .wf-node {
@@ -1570,4 +1587,61 @@ aside.pane {
     padding: 12px 13px;
     gap: 8px;
   }
+}
+
+/* ---------------- Graph pane, playground, loading ---------------- */
+
+.graph-pane { display: flex; flex-direction: column; height: 100%; }
+.graph-area { flex: 1; min-height: 0; }
+.playground {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.playground-input { width: auto; flex: 1; min-width: 160px; max-width: 420px; }
+.react-flow__minimap { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; }
+.react-flow__minimap-node { fill: var(--border-strong); }
+.icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.hf-results { display: flex; flex-direction: column; gap: 4px; max-height: 190px; overflow: auto; margin-top: 6px; }
+.hf-results .item-row { text-align: left; }
+.busy-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 2px;
+  width: 35%;
+  background: var(--accent);
+  z-index: 2000;
+  animation: busy 1.1s ease-in-out infinite;
+}
+@keyframes busy { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+.modal-box { max-height: 92vh; overflow-y: auto; }
+
+/* ---------------- Narrow windows (laptop / split screen) ---------------- */
+
+@media (max-width: 1100px) {
+  .workspace-grid,
+  .workspace-grid.no-left,
+  .workspace-grid.no-right { grid-template-columns: minmax(0, 1fr); position: relative; }
+  .workspace-grid > aside.pane {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: min(300px, 85vw);
+    z-index: 15;
+    box-shadow: var(--shadow-panel);
+  }
+  .workspace-grid > aside.pane:first-child { left: 0; }
+  .workspace-grid > aside.pane:last-child { right: 0; }
+  .topbar .lbl, .topbar .workflow-crumb, .topbar .status-pill { display: none; }
+  .bottom-dock { grid-template-columns: minmax(0, 1fr); overflow: auto; }
+  .bottom-dock > .pane { min-height: 190px; }
+}
+
+@media (max-width: 900px) {
+  .code-split { grid-template-columns: minmax(0, 1fr); overflow: auto; }
 }

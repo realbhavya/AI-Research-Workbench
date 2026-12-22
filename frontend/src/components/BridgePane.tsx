@@ -58,6 +58,7 @@ interface BridgePaneProps {
   loadedModels: string[];
   graphIds?: string[];
   apiBase?: string;
+  onMerged?: () => void;
 }
 
 const LossSparkline: React.FC<{ values: number[] }> = ({ values }) => {
@@ -100,6 +101,7 @@ export const BridgePane: React.FC<BridgePaneProps> = ({
   loadedModels,
   graphIds = [],
   apiBase = "/api",
+  onMerged,
 }) => {
   const [modelA, setModelA] = useState(loadedModels[0] ?? "");
   const [modelB, setModelB] = useState(loadedModels[1] ?? loadedModels[0] ?? "");
@@ -259,6 +261,7 @@ export const BridgePane: React.FC<BridgePaneProps> = ({
         return;
       }
       setMergeResult(data);
+      onMerged?.();
       setStatus(
         `Merged '${data.output_model_id ?? outId}' (${data.param_count?.toLocaleString?.() ?? data.param_count} params · L2 delta ${data.report?.total_l2_delta_from_ref ?? "—"}).`
       );

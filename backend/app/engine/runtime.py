@@ -366,9 +366,18 @@ class ModelSession:
         )
         if tok.pad_token_id is None:
             tok.pad_token = tok.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            repo_or_path, local_files_only=self.local_files_only, attn_implementation="eager"
-        )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                repo_or_path, local_files_only=self.local_files_only, attn_implementation="eager"
+            )
+        except Exception as exc:
+            if "weights_only" not in str(exc):
+                raise
+            # torch's own message suggests turning the safety check off; don't pass that on
+            raise ValueError(
+                f"'{repo_or_path}' only has old-style pickle weights, which can run code when opened. "
+                "Pick a model that ships .safetensors files."
+            ) from exc
         self.tokenizer = tok
         arch = getattr(model.config, "model_type", "causal_lm")
         return model, {

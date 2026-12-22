@@ -45,7 +45,39 @@ import type {
 
 const BASE = "/api";
 
+export interface InferResponse {
+  outputs: { label: string; prob: number }[];
+  layers: Record<string, { mean_abs: number; values: number[] }>;
+}
+export interface HfModel {
+  repo_id: string;
+  downloads: number;
+}
+export interface HfInfo {
+  repo_id: string;
+  size_bytes: number;
+  gated: boolean;
+  custom_code: boolean;
+}
+
+/** Fired with the number of requests in flight, for the loading bar. */
+export const BUSY_EVENT = "wb-busy";
+let pending = 0;
+function track(delta: number) {
+  pending += delta;
+  window.dispatchEvent(new CustomEvent<number>(BUSY_EVENT, { detail: pending }));
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  track(1);
+  try {
+    return await send<T>(path, init);
+  } finally {
+    track(-1);
+  }
+}
+
+async function send<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
@@ -65,6 +97,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  undo: (modelId: string) =>
+    req<{ status: string; undo_depth: number }>(`/models/${encodeURIComponent(modelId)}/undo`, { method: "POST" }),
+  infer: (modelId: string, body: { values?: number[]; prompt?: string }) =>
+    req<InferResponse>(`/models/${encodeURIComponent(modelId)}/infer`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  hfSearch: (q: string) => req<{ models: HfModel[] }>(`/hf/search?q=${encodeURIComponent(q)}`),
+  hfInfo: (repoId: string) => req<HfInfo>(`/hf/info?repo_id=${encodeURIComponent(repoId)}`),
   health: () => req<HealthResponse>("/health"),
   catalog: () => req<CatalogResponse>("/models/catalog"),
   listModels: () => req<{ models: LoadedModelSummary[] }>("/models"),

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, type HfInfo, type HfModel } from "../api";
 import type { CatalogModel, SourceType } from "../types";
 
 interface Props {
@@ -18,6 +18,33 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
   const [checkpointPath, setCheckpointPath] = useState("");
   const [localOnly, setLocalOnly] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<HfModel[] | null>(null);
+  const [info, setInfo] = useState<HfInfo | null>(null);
+  const [searching, setSearching] = useState(false);
+
+  const search = async () => {
+    if (query.trim().length < 2) return;
+    setSearching(true);
+    try {
+      setResults((await api.hfSearch(query.trim())).models);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const pick = async (repoId: string) => {
+    setModelKey(repoId);
+    setInfo(null);
+    try {
+      setInfo(await api.hfInfo(repoId));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -61,7 +88,12 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
           <select
             className="select"
             value={sourceType}
-            onChange={(e) => setSourceType(e.target.value as SourceType)}
+            onChange={(e) => {
+              const next = e.target.value as SourceType;
+              setSourceType(next);
+              if (next === "builtin") setModelKey("xor_mlp");
+              setInfo(null);
+            }}
           >
             <option value="builtin">Built-in (xor_mlp, mod_add_mlp, gpt2)</option>
             <option value="huggingface">Hugging Face repo / local folder</option>
@@ -102,6 +134,53 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
               placeholder="e.g. gpt2 or C:/models/my-lm"
               required
             />
+          </div>
+        )}
+
+        {sourceType === "huggingface" && (
+          <div>
+            <label className="field-label">Search Hugging Face (your search text is sent to huggingface.co)</label>
+            <div className="row">
+              <input
+                className="input"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    search();
+                  }
+                }}
+                placeholder="e.g. tiny gpt2"
+              />
+              <button type="button" className="btn" onClick={search} disabled={searching}>
+                {searching ? "Searching..." : "Search"}
+              </button>
+            </div>
+            {results && (
+              <div className="hf-results">
+                {results.length === 0 && <div className="dim">No text-generation models found.</div>}
+                {results.map((m) => (
+                  <button
+                    type="button"
+                    key={m.repo_id}
+                    className={`item-row ${modelKey === m.repo_id ? "selected" : ""}`}
+                    onClick={() => pick(m.repo_id)}
+                  >
+                    <span className="mono">{m.repo_id}</span>
+                    <span className="dim">{m.downloads.toLocaleString()} downloads</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {info && info.repo_id === modelKey && (
+              <div className="dim" style={{ marginTop: 6 }}>
+                Download size: <strong>{info.size_bytes < 1e9 ? `${Math.ceil(info.size_bytes / 1e6)} MB` : `${(info.size_bytes / 1e9).toFixed(2)} GB`}</strong>. It needs more
+                memory than that to run.
+                {info.gated && " Gated model: accept its terms on huggingface.co, then run `hf auth login` in a terminal."}
+                {info.custom_code && " It ships custom code, which this app will not run, so it may fail to load."}
+              </div>
+            )}
           </div>
         )}
 

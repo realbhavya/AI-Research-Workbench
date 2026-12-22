@@ -8,7 +8,7 @@ import {
   setTutorialCompleted,
   type TutorialStep,
 } from "./components/OnboardingTutorial";
-import { api } from "./api";
+import { api, BUSY_EVENT } from "./api";
 import { CodeEditorPane } from "./components/CodeEditorPane";
 import { DiffLabPane } from "./components/DiffLabPane";
 import { InspectorPane } from "./components/InspectorPane";
@@ -223,7 +223,7 @@ export default function App() {
         placement: "center",
         body: "Zoom 0 shows the macro graph, Zoom 1 shows layer heatmaps, and Zoom 2 drills down into exact neuron/edge weights. Double-click any node to drill in.",
         emptyHint:
-          "Empty canvas state: once you load a model, nodes and the floating zoom toolbar appear here.",
+          "Empty canvas state: once you load a model, its layers appear here.",
       },
       {
         id: "inspector",
@@ -308,6 +308,36 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const onBusy = (e: Event) => setBusy((e as CustomEvent<number>).detail > 0);
+    window.addEventListener(BUSY_EVENT, onBusy);
+    return () => window.removeEventListener(BUSY_EVENT, onBusy);
+  }, []);
+
+  // Narrow windows: side panels start closed and open as drawers over the canvas.
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1100px)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 1100px)");
+    const apply = () => {
+      setNarrow(query.matches);
+      setLeftOpen(!query.matches);
+      setRightOpen(!query.matches);
+    };
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, []);
+
+  const toggleLeft = () => {
+    if (narrow && !leftOpen) setRightOpen(false);
+    setLeftOpen(!leftOpen);
+  };
+  const toggleRight = () => {
+    if (narrow && !rightOpen) setLeftOpen(false);
+    setRightOpen(!rightOpen);
+  };
+
   const refreshModels = useCallback(async () => {
     const res = await api.listModels();
     setModels(res.models);
@@ -391,6 +421,11 @@ export default function App() {
       };
       ws.onerror = () => {
         if (!closed) setWsLive(false);
+      };
+      ws.onmessage = (msg) => {
+        const event = String(JSON.parse(msg.data).event);
+        // These change the model; reads such as traces do not need a reload.
+        if (/^(steering|arch|script|precision)_/.test(event)) live.current.refresh();
       };
     } catch {
       setWsLive(false);
@@ -574,6 +609,52 @@ export default function App() {
     }
   };
 
+  const handleUndo = async () => {
+    if (!activeModelId || !zoom0?.undo_depth) return;
+    try {
+      await api.undo(activeModelId);
+      await Promise.all([refreshModels(), refreshActiveModel(activeModelId)]);
+      notify("Undid the last change.");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    try {
+      await api.loadModel({ model_key: "xor_mlp", source_type: "builtin", device: "cpu" });
+      await refreshModels();
+      setActiveModelId("xor_mlp");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  // Latest handlers for the long-lived keyboard and WebSocket listeners.
+  const live = useRef({ undo: handleUndo, refresh: () => {} });
+  live.current = {
+    undo: handleUndo,
+    refresh: () => {
+      refreshModels().catch(() => {});
+      refreshActiveModel(activeModelId);
+    },
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        e.preventDefault();
+        live.current.undo();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-5]$/.test(e.key)) {
+        setMode((["single", "tracer", "code", "multi", "bridge"] as const)[Number(e.key) - 1]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const activeScript = mode === "multi" ? graphScript : modelScript;
   const activeScriptTitle =
     mode === "multi"
@@ -584,6 +665,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {busy && <div className="busy-bar" role="progressbar" aria-label="Working" />}
       <header className="topbar">
         {/* Left floating cluster: Brand + sidebar toggles */}
         <div className="topbar-cluster">
@@ -591,8 +673,7 @@ export default function App() {
             <span className="brand-mark">
               <LayersIcon size={13} />
             </span>
-            <span>AI Workbench</span>
-            <span className="badge purple">Phase 4</span>
+            <span className="lbl">AI Workbench</span>
           </div>
           <span className="workflow-crumb" title="Active target">
             {mode === "multi" ? (
@@ -609,14 +690,14 @@ export default function App() {
           <span className="topbar-divider" />
           <button
             className={`icon-btn ${leftOpen ? "active" : ""}`}
-            onClick={() => setLeftOpen((v) => !v)}
+            onClick={toggleLeft}
             title="Toggle Node Palette (Ctrl+\\)"
           >
             <PanelLeftIcon size={14} />
           </button>
           <button
             className={`icon-btn ${rightOpen ? "active" : ""}`}
-            onClick={() => setRightOpen((v) => !v)}
+            onClick={toggleRight}
             title="Toggle Inspector (Ctrl+\\)"
           >
             <PanelRightIcon size={14} />
@@ -631,28 +712,28 @@ export default function App() {
               onClick={() => setMode("single")}
             >
               <CpuIcon size={13} />
-              Model
+              <span className="lbl" title="Press 1">Model</span>
             </button>
             <button
               className={`seg-btn ${mode === "tracer" ? "active" : ""}`}
               onClick={() => setMode("tracer")}
             >
               <ActivityIcon size={13} />
-              Tracer
+              <span className="lbl" title="Press 2">Tracer</span>
             </button>
             <button
               className={`seg-btn ${mode === "code" ? "active" : ""}`}
               onClick={() => setMode("code")}
             >
               <CodeIcon size={13} />
-              Code
+              <span className="lbl" title="Press 3">Code</span>
             </button>
             <button
               className={`seg-btn ${mode === "multi" ? "active" : ""}`}
               onClick={() => setMode("multi")}
             >
               <NetworkIcon size={13} />
-              Graph
+              <span className="lbl" title="Press 4">Graph</span>
             </button>
             <button
               className={`seg-btn ${mode === "bridge" ? "active" : ""}`}
@@ -660,7 +741,7 @@ export default function App() {
               title="Multi-Model Bridge & Merging"
             >
               <GitMergeIcon size={13} />
-              Bridge
+              <span className="lbl" title="Press 5">Bridge</span>
             </button>
           </div>
         </div>
@@ -676,6 +757,15 @@ export default function App() {
             {online ? "API" : "Offline"}
           </span>
           <span className="topbar-divider" />
+          <button
+            className="icon-btn"
+            onClick={handleUndo}
+            disabled={!zoom0?.undo_depth}
+            title="Undo the last change (Ctrl+Z)"
+            aria-label="Undo"
+          >
+            ↶
+          </button>
           <button
             className="icon-btn"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -719,6 +809,14 @@ export default function App() {
                   <div className="help-shortcut-row">
                     <span>Toggle side panels</span>
                     <kbd className="help-kbd">Ctrl+\</kbd>
+                  </div>
+                  <div className="help-shortcut-row">
+                    <span>Switch tab</span>
+                    <kbd className="help-kbd">1 – 5</kbd>
+                  </div>
+                  <div className="help-shortcut-row">
+                    <span>Undo</span>
+                    <kbd className="help-kbd">Ctrl+Z</kbd>
                   </div>
                   <div className="help-shortcut-row">
                     <span>Tour Next / Back</span>
@@ -863,6 +961,8 @@ export default function App() {
             onSelectCell={setSelectedCell}
             onRefresh={() => refreshActiveModel(activeModelId)}
             onJumpToCode={handleJumpToCode}
+            onLoadDemo={handleLoadDemo}
+            notify={notify}
           />
         ) : mode === "tracer" ? (
           <TracerPane
@@ -879,7 +979,7 @@ export default function App() {
             notify={notify}
           />
         ) : mode === "bridge" ? (
-          <BridgePane loadedModels={models.map((m) => m.model_id)} graphIds={graphs.map((g) => g.graph_id)} />
+          <BridgePane loadedModels={models.map((m) => m.model_id)} graphIds={graphs.map((g) => g.graph_id)} onMerged={refreshModels} />
         ) : mode === "code" ? (
           <CodeEditorPane
             modelId={activeModelId}

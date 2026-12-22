@@ -103,6 +103,9 @@ export interface Zoom0Response {
   base_total_params: number;
   extra_connections: ExtraConnection[];
   steering_vectors?: SteeringVectorInfo[];
+  task: string;
+  undo_depth: number;
+  samples: { label: string; values: number[] }[];
   nodes: Zoom0Node[];
   edges: Zoom0Edge[];
 }

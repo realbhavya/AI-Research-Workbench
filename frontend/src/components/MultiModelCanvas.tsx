@@ -3,9 +3,12 @@ import ReactFlow, {
   Background,
   Controls,
   MarkerType,
+  Position,
+  type Connection,
   type Edge,
   type Node,
 } from "reactflow";
+import { useInteractiveGraph } from "./flowHooks";
 import { api } from "../api";
 import type {
   AggMode,
@@ -30,6 +33,34 @@ interface Props {
   notify: (msg: string, isError?: boolean) => void;
 }
 
+const DagGraph: React.FC<{
+  nodes: Node[];
+  edges: Edge[];
+  editable: boolean;
+  onConnect: (c: Connection) => void;
+  onRemove: (nodeIds: string[], edgeIds: string[]) => void;
+  onOpen: (id: string) => void;
+}> = ({ nodes, edges, editable, onConnect, onRemove, onOpen }) => {
+  const flow = useInteractiveGraph(nodes, edges);
+  return (
+    <ReactFlow
+      {...flow}
+      fitView
+      fitViewOptions={{ maxZoom: 1.2 }}
+      minZoom={0.1}
+      nodesConnectable={editable}
+      deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
+      onConnect={onConnect}
+      onNodesDelete={(ns) => onRemove(ns.map((n) => n.id), [])}
+      onEdgesDelete={(es) => onRemove([], es.map((e) => e.id))}
+      onNodeDoubleClick={(_, node) => onOpen(node.id)}
+    >
+      <Background color="var(--canvas-dot)" gap={22} size={1.25} />
+      <Controls />
+    </ReactFlow>
+  );
+};
+
 export const MultiModelCanvas: React.FC<Props> = ({
   models,
   graphs,
@@ -50,8 +81,6 @@ export const MultiModelCanvas: React.FC<Props> = ({
   const [nodeModelId, setNodeModelId] = useState("");
   const [nodeAgg, setNodeAgg] = useState<AggMode>("mean");
   const [nodeGroup, setNodeGroup] = useState("");
-  const [edgeSrc, setEdgeSrc] = useState("");
-  const [edgeDst, setEdgeDst] = useState("");
   const [edgeFeedback, setEdgeFeedback] = useState(false);
   const [compat, setCompat] = useState<GraphCompatibilityResponse | null>(null);
   const [lastRun, setLastRun] = useState<GraphRunResponse | null>(null);
@@ -148,13 +177,28 @@ export const MultiModelCanvas: React.FC<Props> = ({
     setNodeId("");
   };
 
-  const addEdge = () => {
-    if (!edgeSrc || !edgeDst) return;
-    const g = ensureDraft();
-    const id = `e_${Date.now().toString(36)}`;
-    g.edges = [...g.edges, { id, source: edgeSrc, target: edgeDst, is_feedback: edgeFeedback }];
-    setDraft(g);
+  // Functional update: deleting a node fires two callbacks in the same tick.
+  const mutate = (change: (g: ModelGraphDef) => void) =>
+    setDraft((prev) => {
+      const g = prev && prev.graph_id === activeGraphId ? structuredClone(prev) : ensureDraft();
+      change(g);
+      return g;
+    });
+
+  const addEdge = ({ source, target }: Connection) => {
+    if (!source || !target) return;
+    mutate((g) => {
+      g.edges = [...g.edges, { id: `e_${Date.now().toString(36)}`, source, target, is_feedback: edgeFeedback }];
+    });
   };
+
+  const remove = (nodeIds: string[], edgeIds: string[]) =>
+    mutate((g) => {
+      g.nodes = g.nodes.filter((n) => !nodeIds.includes(n.id));
+      g.edges = g.edges.filter(
+        (e) => !edgeIds.includes(e.id) && !nodeIds.includes(e.source) && !nodeIds.includes(e.target)
+      );
+    });
 
   const saveDraft = async () => {
     if (!currentGraph) return;
@@ -233,6 +277,8 @@ export const MultiModelCanvas: React.FC<Props> = ({
           : [];
         seen.set(key, {
           id: key,
+          sourcePosition: Position.Right,
+          targetPosition: Position.Left,
           position: { x: 80 + col * 240, y: 120 },
           data: {
             label: isGroup ? (
@@ -302,6 +348,9 @@ export const MultiModelCanvas: React.FC<Props> = ({
           : "amber";
       return {
         id: n.id,
+        type: n.kind === "input" || n.kind === "output" ? n.kind : "default",
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
         position: { x: 60 + c * 255, y: 60 + r * 124 },
         data: {
           label: (
@@ -413,17 +462,11 @@ export const MultiModelCanvas: React.FC<Props> = ({
         <button className="btn btn-sm" onClick={addNode}>+ Node</button>
 
         <span className="dim">|</span>
-        <select className="select mono" style={{ width: 80 }} value={edgeSrc} onChange={(e) => setEdgeSrc(e.target.value)}>
-          <option value="">src</option>
-          {(currentGraph?.nodes ?? []).map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-        </select>
-        <span className="dim">→</span>
-        <select className="select mono" style={{ width: 80 }} value={edgeDst} onChange={(e) => setEdgeDst(e.target.value)}>
-          <option value="">dst</option>
-          {(currentGraph?.nodes ?? []).map((n) => <option key={n.id} value={n.id}>{n.id}</option>)}
-        </select>
-        <label className="row dim"><input type="checkbox" checked={edgeFeedback} onChange={(e) => setEdgeFeedback(e.target.checked)} />fb</label>
-        <button className="btn btn-sm" onClick={addEdge}>+ Edge</button>
+        <span className="dim">Drag from one node to another to connect. Select and press Delete to remove.</span>
+        <label className="row dim" title="New arrows loop back and run as a bounded feedback loop">
+          <input type="checkbox" checked={edgeFeedback} onChange={(e) => setEdgeFeedback(e.target.checked)} />
+          feedback arrows
+        </label>
       </div>
 
       <div className="graph-subbar">
@@ -445,35 +488,20 @@ export const MultiModelCanvas: React.FC<Props> = ({
       </div>
 
       <div className="canvas-body" style={{ display: "grid", gridTemplateColumns: compat || lastRun ? "1fr 270px" : "1fr" }}>
-        <div style={{ position: "relative", minHeight: 0 }}>
+        <div style={{ position: "relative", minHeight: 0, height: "100%" }}>
           {currentGraph ? (
-            <ReactFlow
+            <DagGraph
+              key={`${currentGraph.graph_id}-${collapseGroups}`}
               nodes={rfData.nodes}
               edges={rfData.edges}
-              fitView
-              onNodeDoubleClick={(_, node) => {
-                const found = currentGraph.nodes.find((x) => x.id === node.id);
+              editable={!collapseGroups}
+              onConnect={addEdge}
+              onRemove={remove}
+              onOpen={(id) => {
+                const found = currentGraph.nodes.find((x) => x.id === id);
                 if (found?.model_id) onOpenModel(found.model_id);
               }}
-            >
-              <Background color="var(--canvas-dot)" gap={22} size={1.25} />
-              <Controls />
-              <div className="floating-canvas-toolbar">
-                <button className="btn btn-sm" onClick={() => setCollapseGroups((v) => !v)}>
-                  {collapseGroups ? "Expand Groups" : "Macro-Groups"}
-                </button>
-                <span className="toolbar-sep" />
-                <button className="btn btn-sm" onClick={runCompat}>
-                  Scan Compat
-                </button>
-                <button className="btn btn-sm btn-primary" onClick={runGraphNow}>
-                  Run Graph
-                </button>
-                <button className="btn btn-sm btn-warn" onClick={runCascadeEval}>
-                  Cascade Diff
-                </button>
-              </div>
-            </ReactFlow>
+            />
           ) : (
             <div style={{ display: "flex", height: "100%", alignItems: "center", justifyContent: "center" }} className="dim">
               Click "Load 3-Model Demo" or add nodes above to build an N-model DAG.
