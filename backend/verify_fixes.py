@@ -577,6 +577,37 @@ for mid, folder, kinds_ok in (("ag", d, ("block", "adapter", "head", "lstm", "gr
     post(f"/models/{mid}/blocks/widen", status=400, block=0, count=200)
 post("/models/al/blocks/add", status=400, block=0, type="head")
 
+# -------- change a fact --------
+# the models above are so flat that no word can get much above chance; these are livelier
+sharp = {}
+for name, cls, config in (
+    ("sharpgpt2", GPT2LMHeadModel, GPT2Config(vocab_size=32, n_embd=16, n_layer=2, n_head=2, n_positions=64, initializer_range=0.4, eos_token_id=0, bos_token_id=0)),
+    ("sharpllama", LlamaForCausalLM, LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, initializer_range=0.4, eos_token_id=0, bos_token_id=0)),
+):
+    sharp[name] = os.path.join(TMP, name)
+    PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(sharp[name])
+    torch.manual_seed(0)
+    cls(config).save_pretrained(sharp[name])
+
+for mid, folder in (("fg", sharp["sharpgpt2"]), ("fl", sharp["sharpllama"])):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    state = {k: v.clone() for k, v in s.active_model.state_dict().items()}
+    said = post(f"/models/{mid}/blocks/fact", prompt="The capital of France is", answer="Hello")
+    assert said["after"] > 0.6 and said["after"] > 2 * said["before"], said
+    assert len(said["controls"]) == 6, said
+    changed = [k for k, v in s.active_model.state_dict().items() if not torch.equal(v, state[k])]
+    assert len(changed) == 1 and ("mlp.c_proj" in changed[0] or "down_proj" in changed[0]), changed
+    edit = s.active_model.state_dict()[changed[0]] - state[changed[0]]
+    assert torch.linalg.matrix_rank(edit.double(), tol=1e-5 * float(edit.abs().max())) == 1, "rank-one change"
+    post(f"/models/{mid}/branches/commit", name="fact")
+    edited = s.active_model.state_dict()[changed[0]].clone()
+    post(f"/models/{mid}/undo")
+    assert torch.equal(s.active_model.state_dict()[changed[0]], state[changed[0]]), "undo"
+    post(f"/models/{mid}/branches/checkout", name="fact")
+    assert torch.allclose(s.active_model.state_dict()[changed[0]], edited), "branch reload"
+    post(f"/models/{mid}/blocks/fact", status=400, prompt="The", answer="   ")
+    post(f"/models/{mid}/blocks/fact", status=400, prompt="The", answer="Hello", block=9)
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

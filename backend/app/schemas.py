@@ -322,3 +322,10 @@ class WidenRequest(BaseModel):
     block: int
     count: int = 16
     run_eval: bool = False
+
+
+class FactRequest(BaseModel):
+    prompt: str = Field(..., max_length=1000)
+    answer: str = Field(..., max_length=200)
+    block: Optional[int] = None
+    run_eval: bool = False

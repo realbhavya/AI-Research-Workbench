@@ -38,6 +38,7 @@ from app.engine.tracer import (
 from app.schemas import (
     AddPartRequest,
     BlockRequest,
+    FactRequest,
     PartRequest,
     WidenRequest,
     PromptRequest,
@@ -315,6 +316,11 @@ def remove_part(model_id: str, req: PartRequest):
 @app.post("/models/{model_id}/blocks/widen")
 def widen_mlp(model_id: str, req: WidenRequest):
     return _block_change(model_id, req.run_eval, lambda s: s.widen_mlp(req.block, req.count))
+
+
+@app.post("/models/{model_id}/blocks/fact")
+def change_fact(model_id: str, req: FactRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block))
 
 
 @app.post("/models/{model_id}/blocks/scan")

@@ -197,6 +197,11 @@ with sync_playwright() as p:
     page.wait_for_timeout(1500)
     check("undo restores the head", heads.nth(1).get_attribute("aria-pressed") == "false")
 
+    page.get_by_label("Answer", exact=True).fill("Paris")
+    page.get_by_role("button", name="Change fact").click()
+    page.wait_for_timeout(5000)
+    check("changing a fact reports the chance before and after", page.get_by_text("unrelated test prompts").count()
+          + page.get_by_text("Changed elsewhere").count() == 1)
     page.get_by_label("Add to block 0").select_option("lstm")
     page.wait_for_timeout(2000)
     check("an added part is listed with a strength slider",

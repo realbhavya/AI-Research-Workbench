@@ -246,6 +246,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  changeFact: (modelId: string, prompt: string, answer: string) =>
+    req<FactResult>(`/models/${encodeURIComponent(modelId)}/blocks/fact`, {
+      method: "POST",
+      body: JSON.stringify({ prompt, answer }),
+    }),
+
   scanBlocks: (modelId: string, prompt: string, answer: string) =>
     req<BlocksScan>(`/models/${encodeURIComponent(modelId)}/blocks/scan`, {
       method: "POST",
@@ -617,4 +623,13 @@ export interface BlocksCompare {
   before: string;
   after: string;
   next: { token: string; before: number; after: number }[];
+}
+
+export interface FactResult {
+  block: number;
+  before: number;
+  after: number;
+  steps: number;
+  controls: { prompt: string; was: string; now: string }[];
+  impact_diff?: EvalDiffResponse;
 }

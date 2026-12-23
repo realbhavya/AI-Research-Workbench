@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from app.engine import kinds
-from app.engine import llm
+from app.engine import facts, llm
 from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through, widen
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import TOY_KEYS, build_toy_model
@@ -978,6 +978,18 @@ class ModelSession:
         self._install_hooks()
         self.script_lines.append(f"session.widen_mlp({block}, {count})")
         return {"block": block, "added": count}
+
+    def change_fact(self, prompt: str, answer: str, block: Optional[int] = None) -> Dict[str, Any]:
+        """Edits one MLP layer so `prompt` is answered with `answer`. Undoable, saved in branches."""
+        blocks = llm.find_blocks(self.active_model)
+        block = len(blocks) // 2 if block is None else block
+        if 0 <= block < len(blocks):
+            down = llm.mlp_layers(self.active_model, blocks[block])[1]
+            if down in self.precision_map:
+                raise ValueError(f"Set '{down}' back to FP32 first.")
+        result = facts.change(self.active_model, self.tokenizer, self.device, prompt, answer, block)
+        self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']})")
+        return result
 
     def insert_layer(self, before: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""

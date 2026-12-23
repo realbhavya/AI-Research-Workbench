@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { api, BlockInfo, BlocksCompare, BlocksScan } from "../api";
+import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult } from "../api";
 import { ModelChange, Release } from "./ArrowPanel";
 
 const PARTS: Record<string, string> = {
@@ -27,6 +27,7 @@ export const BlocksView: React.FC<{
   const [text, setText] = useState<BlocksCompare | null>(null);
   const [scan, setScan] = useState<BlocksScan | null>(null);
   const [busy, setBusy] = useState("");
+  const [fact, setFact] = useState<(FactResult & { prompt: string; answer: string }) | null>(null);
 
   useEffect(() => {
     api.getBlocks(modelId).then(
@@ -69,15 +70,39 @@ export const BlocksView: React.FC<{
       >
         <input className="input mono blocks-prompt" aria-label="Prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
         <button className="btn btn-sm btn-primary" disabled={!!busy || !prompt.trim()}>Compare text</button>
-        <input className="input mono" style={{ width: 130 }} aria-label="Answer to scan for" placeholder="answer (optional)"
+        <input className="input mono" style={{ width: 130 }} aria-label="Answer" placeholder="answer"
           value={answer} onChange={(e) => setAnswer(e.target.value)} />
         <button type="button" className="btn btn-sm" disabled={!!busy || !prompt.trim()}
           title="Switches every head and block off one at a time to see which ones the answer depends on"
           onClick={() => ask("Scanning", async () => setScan(await api.scanBlocks(modelId, prompt, answer)))}>
           Importance scan
         </button>
+        <button type="button" className="btn btn-sm btn-warn" disabled={!!busy || !prompt.trim() || !answer.trim()}
+          title="Edits one layer so the model completes the prompt with your answer. Undo puts it back."
+          onClick={() => ask("Editing", () => change(async () => {
+            const result = await api.changeFact(modelId, prompt, answer);
+            setFact({ ...result, prompt, answer });
+            return result;
+          }, "Fact changed. Undo puts it back."))}>
+          Change fact
+        </button>
         {busy && <span className="dim">{busy}…</span>}
       </form>
+
+      {fact && (
+        <div className="card blocks-text">
+          <div>
+            <span className="mono">{JSON.stringify(fact.prompt)}</span> → <span className="mono">{JSON.stringify(fact.answer)}</span>:
+            chance {percent(fact.before)} → <b>{percent(fact.after)}</b> (block {fact.block}, {fact.steps} steps)
+          </div>
+          <div className="dim">
+            {fact.controls.every((c) => c.was === c.now)
+              ? `None of the ${fact.controls.length} unrelated test prompts changed.`
+              : `Changed elsewhere: ${fact.controls.filter((c) => c.was !== c.now).map((c) => `"${c.prompt}"`).join(", ")}.`}
+            {" "}Related facts can still change too (the Eiffel Tower's city may move the Louvre's). Try one with Compare text.
+          </div>
+        </div>
+      )}
 
       {text && (
         <div className="card blocks-text">

@@ -107,6 +107,7 @@ ALLOWED_SCRIPT_METHODS = {
     "set_part_strength",
     "remove_part",
     "widen_mlp",
+    "change_fact",
     "apply_dormancy",
     "set_steering_vector",
     "remove_steering_vector",
