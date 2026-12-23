@@ -231,7 +231,7 @@ export const api = {
     ),
 
   getBlocks: (modelId: string) =>
-    req<{ blocks: BlockInfo[]; default_prompt: string }>(`/models/${encodeURIComponent(modelId)}/blocks`),
+    req<{ blocks: BlockInfo[]; default_prompt: string; lora: BlockInfo["additions"][number] | null }>(`/models/${encodeURIComponent(modelId)}/blocks`),
 
   setBlock: (modelId: string, payload: { block: number; head?: number; scale?: number; skip?: boolean }) =>
     req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/set`, {
@@ -251,6 +251,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ prompt, answer }),
     }),
+
+  teach: (modelId: string, examples: string[], steps: number, target: "lora" | "parts", resume: boolean) =>
+    req<{ loss_before: number; loss_after: number; steps: number; learned: boolean; impact_diff?: EvalDiffResponse }>(
+      `/models/${encodeURIComponent(modelId)}/blocks/teach`,
+      { method: "POST", body: JSON.stringify({ examples, steps, target, resume }) }
+    ),
 
   scanBlocks: (modelId: string, prompt: string, answer: string) =>
     req<BlocksScan>(`/models/${encodeURIComponent(modelId)}/blocks/scan`, {
@@ -607,7 +613,7 @@ export interface BlockInfo {
   heads: number;
   scales: number[];
   skipped: boolean;
-  additions: { id: string; type: string; strength: number }[];
+  additions: { id: string; type: string; strength: number; trained?: number }[];
   /** Neurons inside the block's MLP; 0 if it can't be widened. */
   mlp_size: number;
 }

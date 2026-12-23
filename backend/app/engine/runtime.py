@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from app.engine import kinds
-from app.engine import facts, llm
+from app.engine import facts, llm, teach
 from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through, widen
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import TOY_KEYS, build_toy_model
@@ -299,6 +299,7 @@ class ModelSession:
         self.blocks: Dict[str, Dict[str, Any]] = {}     # Transformer heads and blocks, see llm.py
         self.additions: List[Dict[str, Any]] = []       # parts added to a Transformer, see llm.py
         self.parts: Dict[str, nn.Module] = {}           # their modules, by id
+        self.teacher: Any = None                        # optimiser of the current training run
         self.base_model, self.meta = self._load_base_model()
         self.base_model = self.base_model.to("cpu").eval()
         self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
@@ -991,6 +992,14 @@ class ModelSession:
         self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']})")
         return result
 
+    def teach(self, examples: List[str], steps: int = 20, target: str = "lora", resume: bool = False) -> Dict[str, Any]:
+        """Trains add-on weights (or the added parts) on example sentences; see teach.py."""
+        result = teach.train(self, examples, steps, target, resume)
+        more = ", resume=True" if resume else ""
+        if result["steps"]:
+            self.script_lines.append(f"session.teach({list(examples)!r}, steps={int(steps)}, target={target!r}{more})")
+        return result
+
     def insert_layer(self, before: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""
         if before not in self.layer_names:
@@ -1452,6 +1461,11 @@ class ModelSession:
                 for layer, entry in self.steering_vectors.items()
             },
         }
+        trained = {
+            f"part::{spec['id']}::{name}": value.detach().cpu()
+            for spec in self.additions if spec.get("trained")
+            for name, value in self.parts[spec["id"]].state_dict().items()
+        }
         res = self.store.save_branch(
             model_id=self.model_id,
             branch_name=branch_name,
@@ -1460,7 +1474,7 @@ class ModelSession:
             meta=meta,
             deltas=self._extract_deltas(),
             masks=self.soft_masks,
-            extra_conn_weights=self.extra_conn_weights,
+            extra_conn_weights={**self.extra_conn_weights, **trained},
             precision_backups=self._fp32_weight_backups,
             script_lines=self.script_lines,
         )
@@ -1493,6 +1507,14 @@ class ModelSession:
         self.links = copy.deepcopy(meta.get("links", {}))
         self.blocks = copy.deepcopy(meta.get("blocks", {}))
         self.additions = copy.deepcopy(meta.get("additions", []))
+        self.parts = {}
+        for spec in self.additions:
+            if spec.get("trained"):
+                prefix = f"part::{spec['id']}::"
+                part = llm.build(self.base_model, spec)
+                part.load_state_dict({k[len(prefix):]: v for k, v in extra_weights.items() if k.startswith(prefix)})
+                self.parts[spec["id"]] = part.to(self.device)
+        extra_weights = {k: v for k, v in extra_weights.items() if not k.startswith("part::")}
         add_inserted(rebuilt, self.inserts)
         self.layer_names = self._discover_layers(rebuilt)
         self.paired_next = self._infer_paired_layers_for(rebuilt)

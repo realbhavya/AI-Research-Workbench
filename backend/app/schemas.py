@@ -329,3 +329,10 @@ class FactRequest(BaseModel):
     answer: str = Field(..., max_length=200)
     block: Optional[int] = None
     run_eval: bool = False
+
+
+class TeachRequest(BaseModel):
+    examples: List[str] = Field(..., min_length=1, max_length=50)
+    steps: int = Field(10, ge=1, le=200)
+    target: Literal["lora", "parts"] = "lora"
+    resume: bool = False

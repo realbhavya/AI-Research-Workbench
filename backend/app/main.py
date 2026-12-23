@@ -38,6 +38,7 @@ from app.engine.tracer import (
 from app.schemas import (
     AddPartRequest,
     BlockRequest,
+    TeachRequest,
     FactRequest,
     PartRequest,
     WidenRequest,
@@ -321,6 +322,19 @@ def widen_mlp(model_id: str, req: WidenRequest):
 @app.post("/models/{model_id}/blocks/fact")
 def change_fact(model_id: str, req: FactRequest):
     return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block))
+
+
+@app.post("/models/{model_id}/blocks/teach")
+def teach_model(model_id: str, req: TeachRequest):
+    def run(s):
+        return s.teach(req.examples, req.steps, req.target, req.resume)
+
+    if not req.resume:
+        return _block_change(model_id, False, run)
+    try:  # later chunks of one training run: no new undo step
+        return run(registry.get(model_id))
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/models/{model_id}/blocks/scan")

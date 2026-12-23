@@ -108,6 +108,7 @@ ALLOWED_SCRIPT_METHODS = {
     "remove_part",
     "widen_mlp",
     "change_fact",
+    "teach",
     "apply_dormancy",
     "set_steering_vector",
     "remove_steering_vector",
@@ -888,6 +889,7 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
         "inserts": copy.deepcopy(session.inserts),
         "blocks": copy.deepcopy(session.blocks),
         "additions": copy.deepcopy(session.additions),
+        "parts": dict(session.parts),
         "steering_vectors": {
             k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
             for k, v in session.steering_vectors.items()
@@ -916,6 +918,7 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.inserts = copy.deepcopy(snap["inserts"])
     session.blocks = copy.deepcopy(snap["blocks"])
     session.additions = copy.deepcopy(snap["additions"])
+    session.parts = dict(snap["parts"])
     session.steering_vectors = {
         k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
         for k, v in snap["steering_vectors"].items()

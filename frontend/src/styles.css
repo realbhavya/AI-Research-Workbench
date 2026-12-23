@@ -1741,3 +1741,7 @@ aside.pane {
 .item-row > * { min-width: 0; overflow-wrap: anywhere; }
 .block-add { width: 90px; flex: none; }
 .block-part { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: 78px; }
+.blocks-list { border: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.blocks-teach { display: flex; flex-direction: column; gap: 6px; }
+.blocks-teach summary { cursor: pointer; }
+.blocks-teach textarea { width: 100%; resize: vertical; }

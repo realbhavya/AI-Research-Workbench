@@ -202,6 +202,17 @@ with sync_playwright() as p:
     page.wait_for_timeout(5000)
     check("changing a fact reports the chance before and after", page.get_by_text("unrelated test prompts").count()
           + page.get_by_text("Changed elsewhere").count() == 1)
+    page.get_by_text("Teach it with example sentences").click()
+    page.get_by_label("Example sentences").fill("The capital of France is Paris")
+    page.get_by_label("Training steps").select_option("20")
+    page.get_by_role("button", name="Train", exact=True).click()
+    page.wait_for_timeout(6000)
+    trained = page.get_by_text("20 of 20 steps").count()
+    check("training shows progress and lists the add-on weights", trained == 1 and page.locator(".block-part").count() == 1,
+          (trained, page.locator(".block-part").count()))
+    page.screenshot(path=str(SHOTS / "teach.png"))
+    page.locator(".block-part").get_by_role("button", name="Remove").click()
+    page.wait_for_timeout(1500)
     page.get_by_label("Add to block 0").select_option("lstm")
     page.wait_for_timeout(2000)
     check("an added part is listed with a strength slider",

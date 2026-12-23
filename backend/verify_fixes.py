@@ -608,6 +608,83 @@ for mid, folder in (("fg", sharp["sharpgpt2"]), ("fl", sharp["sharpllama"])):
     post(f"/models/{mid}/blocks/fact", status=400, prompt="The", answer="   ")
     post(f"/models/{mid}/blocks/fact", status=400, prompt="The", answer="Hello", block=9)
 
+# -------- teach it (LoRA, or the added parts) --------
+lines = ["The capital of France is Hello", "Hello world is The capital"]
+for mid, folder in (("tg", sharp["sharpgpt2"]), ("tl", sharp["sharpllama"])):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    clean = logits()
+    base_state = {k: v.clone() for k, v in s.active_model.state_dict().items()}
+    first = post(f"/models/{mid}/blocks/teach", examples=lines, steps=10)
+    later = post(f"/models/{mid}/blocks/teach", examples=lines, steps=30, resume=True)
+    assert later["loss_after"] < first["loss_before"] - 0.3, (first, later)
+    assert len(s.undo_stack) == 1, "one training run is one undo step"
+    assert all(torch.equal(v, base_state[k]) for k, v in s.active_model.state_dict().items()), "the model's own weights stay"
+    taught = logits()
+    assert c.get(f"/models/{mid}/blocks").json()["lora"]["trained"] == 40
+    post(f"/models/{mid}/branches/commit", name="taught")
+    log = "\n".join(s.script_lines)
+    post(f"/models/{mid}/blocks/strength", id="lora", strength=0.0)
+    assert torch.allclose(logits(), clean, atol=1e-6), "switched off means the original answers"
+    post(f"/models/{mid}/undo")
+    assert torch.allclose(logits(), taught)
+    post(f"/models/{mid}/undo")
+    assert torch.allclose(logits(), clean, atol=1e-6) and not s.additions, "undoing the run removes the add-on"
+    post(f"/models/{mid}/branches/checkout", name="taught")
+    assert torch.allclose(logits(), taught), "trained weights come back from a branch"
+    exported_says(s, mid, f"taught_{mid}")
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    post(f"/models/{mid}r/script/run", script=log)
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, taught, atol=1e-4), "replay"
+    # once the examples are learned, more training does nothing
+    from app.engine import teach
+    teach.LEARNED, keep = 100.0, teach.LEARNED
+    idle = post(f"/models/{mid}/blocks/teach", examples=lines, steps=5)
+    assert idle["steps"] == 0 and idle["learned"], idle
+    teach.LEARNED = keep
+    post(f"/models/{mid}/undo")
+
+    # holding the control sentences keeps them much closer to what they were
+    def moved(strength):
+        teach.KEEP, held = strength, teach.KEEP
+        post(f"/models/{mid}/blocks/remove", id="lora")
+        post(f"/models/{mid}/blocks/teach", examples=lines, steps=100)
+        teach.KEEP = held
+        from app.engine.facts import CONTROLS
+        total = 0.0
+        with torch.no_grad():
+            for text in CONTROLS:
+                t = s.tokenizer(text, return_tensors="pt")["input_ids"]
+                was = s.base_model(t).logits.log_softmax(-1)
+                total += float((was.exp() * (was - s.active_model(t).logits.log_softmax(-1))).sum(-1).mean())
+        return total
+
+    free, held = moved(0.0), moved(teach.KEEP)
+    assert held < free * 0.7, ("controls must be held", held, free)
+
+    # a removed add-on starts fresh the next time
+    post(f"/models/{mid}/blocks/remove", id="lora")
+    assert torch.allclose(logits(), clean, atol=1e-6)
+    fresh = post(f"/models/{mid}/blocks/teach", examples=lines, steps=1)
+    assert abs(fresh["loss_before"] - first["loss_before"]) < 1e-5, (fresh, first)
+    # training the added parts instead
+    post(f"/models/{mid}/blocks/remove", id="lora")
+    post(f"/models/{mid}/blocks/teach", status=400, examples=lines, target="parts")
+    for kind in ("adapter", "block", "lstm"):
+        post(f"/models/{mid}/blocks/add", block=0, type=kind)
+    made = post(f"/models/{mid}/blocks/teach", examples=lines, steps=30, target="parts")
+    assert made["loss_after"] < made["loss_before"], made
+    assert all(a["strength"] == 1.0 and a["trained"] == 30 for a in s.additions), s.additions
+    post(f"/models/{mid}/blocks/teach", status=400, examples=["x"], steps=1)
+    post(f"/models/{mid}/blocks/remove", id=s.additions[0]["id"])
+    post(f"/models/{mid}/blocks/teach", status=400, examples=lines, target="parts", resume=True)
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

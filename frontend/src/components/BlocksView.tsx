@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult } from "../api";
 import { ModelChange, Release } from "./ArrowPanel";
 
@@ -8,6 +8,7 @@ const PARTS: Record<string, string> = {
   adapter: "adapter",
   lstm: "LSTM branch",
   gru: "GRU branch",
+  lora: "small add-on weights (LoRA)",
 };
 
 const percent = (p: number) => `${(p * 100).toFixed(p < 0.01 ? 2 : 1)}%`;
@@ -27,12 +28,21 @@ export const BlocksView: React.FC<{
   const [text, setText] = useState<BlocksCompare | null>(null);
   const [scan, setScan] = useState<BlocksScan | null>(null);
   const [busy, setBusy] = useState("");
+  const [lora, setLora] = useState<BlockInfo["additions"][number] | null>(null);
+  const [lessons, setLessons] = useState("");
+  const [rounds, setRounds] = useState(60);
+  const [target, setTarget] = useState<"lora" | "parts">("lora");
+  const [progress, setProgress] = useState("");
+  const stop = useRef(false);
+  // leaving the view or the model stops a training run after its current chunk
+  useEffect(() => () => void (stop.current = true), []);
   const [fact, setFact] = useState<(FactResult & { prompt: string; answer: string }) | null>(null);
 
   useEffect(() => {
     api.getBlocks(modelId).then(
       (r) => {
         setBlocks(r.blocks);
+        setLora(r.lora);
         setPrompt((p) => p || r.default_prompt);
       },
       (err) => notify(err.message, true)
@@ -51,6 +61,41 @@ export const BlocksView: React.FC<{
       setBusy("");
     }
   };
+
+  const teach = () =>
+    ask("Training", async () => {
+      const examples = lessons.split("\n").map((l) => l.trim()).filter(Boolean);
+      stop.current = false;
+      let done = 0;
+      let start = 0;
+      try {
+        while (done < rounds && !stop.current) {
+          const r = await api.teach(modelId, examples, Math.min(10, rounds - done), target, done > 0);
+          if (!done) start = r.loss_before;
+          done += r.steps;
+          setProgress(`${done} of ${rounds} steps · loss ${start.toFixed(2)} → ${r.loss_after.toFixed(2)} (lower is better)` +
+            (r.learned ? " · learned, so it stopped" : ""));
+          if (r.learned) break;
+        }
+      } finally {
+        // one refresh at the end, also after a failure part way through
+        if (done) await change(async () => ({}), `Trained for ${done} steps. Undo reverts the whole run.`);
+      }
+    });
+
+  const partRow = (a: BlockInfo["additions"][number]) => (
+    <div key={a.id} className="block-part">
+      <span className="badge green">{PARTS[a.type]}</span>
+      {a.trained ? <span className="dim">trained {a.trained} steps</span> : null}
+      <Release label="Strength" value={a.strength} min={-2} max={2} step={0.1} show={(v) => v.toFixed(1)}
+        onApply={(strength) => change(() => api.editParts(modelId, "strength", { id: a.id, strength }),
+          `${PARTS[a.type]}: strength ${strength}.`)} />
+      <button className="btn btn-sm" disabled={!!busy}
+        onClick={() => change(() => api.editParts(modelId, "remove", { id: a.id }), `Removed the ${PARTS[a.type]}.`)}>
+        Remove
+      </button>
+    </div>
+  );
 
   const peak = scan ? Math.max(1e-9, ...scan.heads.flat().map(Math.abs), ...scan.blocks.map(Math.abs)) : 1;
   // orange: the answer needs it; blue: the answer is better without it
@@ -125,6 +170,33 @@ export const BlocksView: React.FC<{
         </div>
       )}
 
+      <details className="card blocks-teach">
+        <summary>Teach it with example sentences</summary>
+        <textarea className="input mono" rows={3} aria-label="Example sentences" value={lessons}
+          placeholder="One sentence per line, written the way the model should say it"
+          onChange={(e) => setLessons(e.target.value)} />
+        <div className="row-wrap">
+          <select className="select" aria-label="What to train" value={target}
+            onChange={(e) => setTarget(e.target.value as "lora" | "parts")}>
+            <option value="lora">train small add-on weights (LoRA)</option>
+            <option value="parts">train the parts added below</option>
+          </select>
+          <select className="select" aria-label="Training steps" style={{ width: 110 }} value={rounds}
+            onChange={(e) => setRounds(Number(e.target.value))}>
+            {[20, 60, 200].map((n) => <option key={n} value={n}>{n} steps</option>)}
+          </select>
+          <button type="button" className="btn btn-sm btn-primary" disabled={!!busy || !lessons.trim()} onClick={teach}>
+            Train
+          </button>
+          {busy === "Training" && (
+            <button type="button" className="btn btn-sm" onClick={() => (stop.current = true)}>Stop</button>
+          )}
+          <span className="dim">{progress}</span>
+        </div>
+        <div className="dim">The model's own weights are not changed. Without a GPU, only small models are practical.</div>
+      </details>
+      {lora && partRow(lora)}
+
       <label className="row dim">
         Clicking a head sets it to
         <select className="select" style={{ width: 90 }} value={strength} onChange={(e) => setStrength(Number(e.target.value))}>
@@ -135,6 +207,7 @@ export const BlocksView: React.FC<{
         (click again to restore)
       </label>
 
+      <fieldset className="blocks-list" disabled={busy === "Training"}>
       {blocks.map((b) => (
         <React.Fragment key={b.index}>
         <div className={`block-row ${b.skipped ? "skipped" : ""}`}>
@@ -173,24 +246,14 @@ export const BlocksView: React.FC<{
                     ? "Its strength starts at 0." : "Answers are unchanged until it is trained."}`);
             }}>
             <option value="" disabled>+ add…</option>
-            {Object.entries(PARTS).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+            {Object.entries(PARTS).filter(([type]) => type !== "lora").map(([type, label]) => <option key={type} value={type}>{label}</option>)}
             {b.mlp_size > 0 && <option value="widen">16 more MLP neurons (now {b.mlp_size})</option>}
           </select>
         </div>
-        {b.additions.map((a) => (
-          <div key={a.id} className="block-part">
-            <span className="badge green">{PARTS[a.type]}</span>
-            <Release label="Strength" value={a.strength} min={-2} max={2} step={0.1} show={(v) => v.toFixed(1)}
-              onApply={(strength) => change(() => api.editParts(modelId, "strength", { id: a.id, strength }),
-                `${PARTS[a.type]}: strength ${strength}.`)} />
-            <button className="btn btn-sm"
-              onClick={() => change(() => api.editParts(modelId, "remove", { id: a.id }), `Removed the ${PARTS[a.type]}.`)}>
-              Remove
-            </button>
-          </div>
-        ))}
+        {b.additions.map(partRow)}
         </React.Fragment>
       ))}
+      </fieldset>
     </div>
   );
 };

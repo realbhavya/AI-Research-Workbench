@@ -88,8 +88,12 @@ def install(
             handles.append(block.module.register_forward_hook(skip_block, with_kwargs=True))
     # Registered after skips, so a part added to a skipped block still runs.
     for spec in additions:
-        block = blocks[spec["block"]]
         part, strength = parts[spec["id"]], spec["strength"]
+        if spec["type"] == "lora":
+            for name, target in _lora_targets(blocks):
+                handles.append(target.register_forward_hook(_add_on(part.pairs[name], strength)))
+            continue
+        block = blocks[spec["block"]]
         if spec["type"] == "head":
             handles.append(block.attention.register_forward_hook(_beside_attention(part, strength), with_kwargs=True))
         else:
@@ -144,6 +148,35 @@ def _beside_attention(part: nn.Module, strength: float):
     return _hook
 
 
+def _lora_targets(blocks: List[Block]) -> List[Tuple[str, nn.Module]]:
+    """Where the add-on weights sit: each block's attention output and MLP. Neither ever
+    changes size, so widening or adding heads later doesn't break a trained add-on."""
+    targets = []
+    for i, block in enumerate(blocks):
+        targets.append((f"{i}_attn", block.proj))
+        if isinstance(getattr(block.module, "mlp", None), nn.Module):
+            targets.append((f"{i}_mlp", block.module.mlp))
+    return targets
+
+
+def _add_on(pair: nn.Module, strength: float):
+    def _hook(_mod: nn.Module, inp: Any, out: torch.Tensor) -> torch.Tensor:
+        return out + strength * pair(inp[0])
+
+    return _hook
+
+
+class Lora(nn.Module):
+    """Small low-rank weights added beside existing layers; they start doing nothing."""
+
+    def __init__(self, sizes: Dict[str, Tuple[int, int]], rank: int = 4) -> None:
+        super().__init__()
+        self.pairs = nn.ModuleDict()
+        for name, (n_in, n_out) in sizes.items():
+            self.pairs[name] = nn.Sequential(nn.Linear(n_in, rank, bias=False), nn.Linear(rank, n_out, bias=False))
+            _zero(self.pairs[name][1])
+
+
 class ExtraHead(nn.Module):
     """One more attention head reading what the block's attention reads. Its output starts at zero."""
 
@@ -185,10 +218,19 @@ ADDITIONS = {"block": 1.0, "head": 1.0, "adapter": 1.0, "lstm": 0.0, "gru": 0.0}
 
 def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
     """A new part for `model` (pass the untouched model), the same every time for the same spec."""
-    block = find_blocks(model)[spec["block"]]
     kind = spec["type"]
-    weight = block.proj.weight
+    blocks = find_blocks(model)
     width = model.config.hidden_size
+    if kind == "lora":
+        sizes = {
+            name: (head_width(blocks[int(name.split("_")[0])]) * blocks[0].heads if name.endswith("attn") else width, width)
+            for name, _ in _lora_targets(blocks)
+        }
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(spec["seed"])
+            return Lora(sizes).to(blocks[0].proj.weight.device, blocks[0].proj.weight.dtype).eval()
+    block = blocks[spec["block"]]
+    weight = block.proj.weight
     if kind == "block":
         part = copy.deepcopy(block.module)
         mlp = getattr(part, "mlp", None)
@@ -248,7 +290,8 @@ def describe(session: Any) -> Dict[str, Any]:
             "additions": [s for s in session.additions if s["block"] == i],
             "mlp_size": _mlp_size(model, block),
         })
-    return {"blocks": out, "default_prompt": session.meta.get("default_prompt", "")}
+    lora = next((s for s in session.additions if s["type"] == "lora"), None)
+    return {"blocks": out, "lora": lora, "default_prompt": session.meta.get("default_prompt", "")}
 
 
 def _mlp_size(model: nn.Module, block: Block) -> int:
