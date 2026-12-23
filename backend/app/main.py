@@ -66,6 +66,7 @@ from app.schemas import (
     TraceReportRequest,
     TraceRequest,
     WeightEditRequest,
+    AddNeuronsRequest,
     InferRequest,
     InsertLayerRequest,
     LinkRequest,
@@ -298,6 +299,11 @@ def set_link(model_id: str, req: LinkRequest):
     return _change(model_id, req.run_eval, lambda s: s.set_link(req.layer, req.scale, req.prune, req.cut, req.bypass))
 
 
+@app.post("/models/{model_id}/surgery/neurons/add")
+def add_neurons(model_id: str, req: AddNeuronsRequest):
+    return _change(model_id, req.run_eval, lambda s: s.add_neurons(req.where, req.count))
+
+
 @app.post("/models/{model_id}/surgery/layer/insert")
 def insert_layer(model_id: str, req: InsertLayerRequest):
     return _change(model_id, req.run_eval, lambda s: s.insert_layer(req.before))
@@ -350,7 +356,9 @@ def undo(model_id: str):
 @app.post("/models/{model_id}/infer")
 def infer(model_id: str, req: InferRequest):
     try:
-        return run_infer(registry.get(model_id), values=req.values, prompt=req.prompt)
+        dumped = req.model_dump()
+        return run_infer(registry.get(model_id), values=req.values, prompt=req.prompt,
+                         inject=dumped["inject"], probe=dumped["probe"])
     except (KeyError, ValueError, IndexError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

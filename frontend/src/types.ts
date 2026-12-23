@@ -84,6 +84,8 @@ export interface Zoom0Node {
   steering_alpha?: number | null;
   precision?: PrecisionMode;
   inserted: boolean;
+  /** Positions of neurons that were added, not trained. */
+  new_neurons: number[];
 }
 
 /** How the weights on the arrow into a layer are applied. */
@@ -114,6 +116,8 @@ export interface Zoom0Response {
   extra_connections: ExtraConnection[];
   steering_vectors?: SteeringVectorInfo[];
   task: string;
+  new_inputs: number;
+  new_outputs: number;
   undo_depth: number;
   samples: { label: string; values: number[] }[];
   nodes: Zoom0Node[];

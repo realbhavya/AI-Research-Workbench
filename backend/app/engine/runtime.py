@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from app.engine.links import DEFAULT_LINK, add_inserted, link_hook, order_layers, pass_through
+from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import build_toy_model
 
@@ -73,15 +73,13 @@ def restore_output_neuron_from(
     orig_out: int,
     orig_in_map: List[int],
 ) -> None:
-    orig_in_t = torch.tensor(orig_in_map, dtype=torch.long, device=base_mod.weight.device)
+    base_w = get_canonical_weight(base_mod)
+    row = torch.tensor([float(base_w[orig_out, i]) if i >= 0 else 0.0 for i in orig_in_map])
+    row = row.to(target_mod.weight.device, target_mod.weight.dtype)
     if isinstance(target_mod, nn.Linear):
-        target_mod.weight.data[cur_out, :] = base_mod.weight.data[orig_out, orig_in_t].to(
-            target_mod.weight.device, target_mod.weight.dtype
-        )
+        target_mod.weight.data[cur_out, :] = row
     elif is_conv1d(target_mod):
-        target_mod.weight.data[:, cur_out] = base_mod.weight.data[orig_in_t, orig_out].to(
-            target_mod.weight.device, target_mod.weight.dtype
-        )
+        target_mod.weight.data[:, cur_out] = row
     if (
         getattr(target_mod, "bias", None) is not None
         and getattr(base_mod, "bias", None) is not None
@@ -240,6 +238,13 @@ def _apply_physical_slice_pair(
     else:
         raise TypeError(f"Unsupported downstream layer type: {type(nmod)}")
     set_module(model, next_layer, new_nmod)
+
+
+def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
+    if op.get("op") == "grow":
+        grow_layers(model, op["layer"], op["next_layer"], op["count"])
+    else:
+        _apply_physical_slice_pair(model, op["layer"], op["next_layer"], op["keep"])
 
 
 def _auto_device(requested: Optional[str]) -> str:
@@ -471,6 +476,8 @@ class ModelSession:
             src_conns.setdefault(conn["source_layer"], []).append(conn)
             dst_conns.setdefault(conn["target_layer"], []).append(conn)
 
+        self._install_grown_hooks()
+
         # Arrow controls run first, so skips, steering and mutes apply to their result.
         for name, link in self.links.items():
             if name in self.layer_names:
@@ -632,7 +639,8 @@ class ModelSession:
                     base_mod = self._reference_module(layer)
                     orig_o = self.orig_out_map[layer][out_idx]
                     orig_i = self.orig_in_map[layer][in_idx]
-                    new_val = float(get_canonical_weight(base_mod)[orig_o, orig_i].item())
+                    new_val = (float(get_canonical_weight(base_mod)[orig_o, orig_i].item())
+                               if orig_o >= 0 and orig_i >= 0 else 0.0)
                 except (AttributeError, KeyError, IndexError):
                     new_val = old_val
             set_canonical_weight_value(mod, out_idx, in_idx, new_val)
@@ -716,6 +724,72 @@ class ModelSession:
         self._install_hooks()
         self.script_lines.append(f"session.remove_skip_connection({connection_id!r})")
         return {"removed": removed, "extra_connections": self.extra_connections}
+
+    # -------------------- Added Neurons --------------------
+
+    def added_io(self) -> Tuple[int, int]:
+        """How many model inputs and outputs have been added."""
+        grows = [s for s in self.slices if s.get("op") == "grow"]
+        return (sum(s["count"] for s in grows if s["layer"] is None),
+                sum(s["count"] for s in grows if s["next_layer"] is None))
+
+    def _install_grown_hooks(self) -> None:
+        """Built-in samples get zeros for new inputs; new outputs stay out of scoring."""
+        new_in, new_out = self.added_io()
+        if new_in:
+            def _pad(_m: nn.Module, inp: Any) -> Any:
+                x = inp[0]
+                full = get_layer_dims(get_module(self.active_model, self.layer_names[0]))[0]
+                if x.shape[-1] == full - new_in:
+                    return (F.pad(x, (0, new_in)),) + inp[1:]
+                return None
+
+            self._hooks.append(self.active_model.register_forward_pre_hook(_pad))
+        if new_out:
+            self._hooks.append(self.active_model.register_forward_hook(
+                lambda _m, _inp, out: out[..., : out.shape[-1] - new_out]))
+
+    def add_neurons(self, where: str, count: int = 1) -> Dict[str, Any]:
+        """where is "input" or a layer name (the last layer means new model outputs)."""
+        if self.meta.get("task") == "causal_lm":
+            raise ValueError("Text models have fixed shapes, so neurons can't be added to them.")
+        count = int(count)
+        if not 1 <= count <= 16:
+            raise ValueError("Add between 1 and 16 neurons at a time.")
+        if where == "input":
+            layer, nxt = None, self.layer_names[0]
+        elif where not in self.layer_names:
+            raise KeyError(f"Layer '{where}' not found.")
+        elif where == self.layer_names[-1]:
+            layer, nxt = where, None
+        else:
+            layer, nxt = where, self.layer_names[self.layer_names.index(where) + 1]
+            if get_layer_dims(get_module(self.active_model, layer))[1] != get_layer_dims(get_module(self.active_model, nxt))[0]:
+                raise ValueError(f"'{layer}' does not feed '{nxt}' directly, so it can't be widened.")
+        touched = [n for n in (layer, nxt) if n]
+        for name in touched:
+            if any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
+                raise ValueError(f"Remove the skip wires on '{name}' first.")
+            if name in self.precision_map:
+                raise ValueError(f"Set '{name}' back to FP32 first.")
+            if sum(get_layer_dims(get_module(self.active_model, name))) + count > 1024:
+                raise ValueError(f"'{name}' is too large to widen.")
+
+        self._clear_hooks()
+        grow_layers(self.active_model, layer, nxt, count)
+        if layer:
+            self.orig_out_map[layer] = self.orig_out_map[layer] + [-1] * count
+            if layer in self.soft_masks:
+                self.soft_masks[layer] = torch.cat([self.soft_masks[layer], torch.ones(count)])
+            if layer in self.steering_vectors:
+                vec = self.steering_vectors[layer]["vector"]
+                self.steering_vectors[layer]["vector"] = torch.cat([vec, torch.zeros(count)])
+        if nxt:
+            self.orig_in_map[nxt] = self.orig_in_map[nxt] + [-1] * count
+        self.slices.append({"op": "grow", "layer": layer, "next_layer": nxt, "count": count})
+        self._install_hooks()
+        self.script_lines.append(f"session.add_neurons({where!r}, {count})")
+        return {"added": count, "where": where}
 
     # -------------------- Arrow Controls & Added Layers --------------------
 
@@ -839,7 +913,7 @@ class ModelSession:
         if mode == "active":
             base_in, base_out = get_layer_dims(base_mod)
             has_in = max(self.orig_in_map[layer]) < base_in and base_mod is not mod
-            no_base = {i for i in targets if not has_in or self.orig_out_map[layer][i] >= base_out}
+            no_base = {i for i in targets if not has_in or not 0 <= self.orig_out_map[layer][i] < base_out}
             mask = self.soft_masks.get(layer)
             if any(mask is None or mask[i] != 0.0 for i in no_base):
                 raise ValueError(
@@ -1024,7 +1098,7 @@ class ModelSession:
     def _compute_post_slice_baseline(self) -> nn.Module:
         model = add_inserted(copy.deepcopy(self.base_model).to("cpu").eval(), self.inserts)
         for sl in self.slices:
-            _apply_physical_slice_pair(model, sl["layer"], sl["next_layer"], sl["keep"])
+            _apply_shape_op(model, sl)
         return model
 
     def _extract_deltas(self) -> Dict[str, torch.Tensor]:
@@ -1246,7 +1320,7 @@ class ModelSession:
         self.paired_next = self._infer_paired_layers_for(rebuilt)
         self.slices = copy.deepcopy(meta.get("slices", []))
         for sl in self.slices:
-            _apply_physical_slice_pair(rebuilt, sl["layer"], sl["next_layer"], sl["keep"])
+            _apply_shape_op(rebuilt, sl)
 
         params = dict(rebuilt.named_parameters())
         for name, delta in deltas.items():
@@ -1361,7 +1435,8 @@ class ModelSession:
                         "in_features": in_d,
                         "out_features": out_d,
                         "base_out_features": base_out_d,
-                        "is_sliced": out_d != base_out_d,
+                        "is_sliced": out_d < base_out_d,
+                        "new_neurons": [i for i, o in enumerate(self.orig_out_map.get(name, [])) if o < 0],
                         "param_count": param_count,
                         "sparsity": round(sparsity, 4),
                         "soft_muted_neurons": soft_muted,
@@ -1398,10 +1473,12 @@ class ModelSession:
                 "extra_connections": self.extra_connections,
                 "steering_vectors": self.list_steering_vectors(),
                 "task": self.meta.get("task"),
+                "new_inputs": self.added_io()[0],
+                "new_outputs": self.added_io()[1],
                 "undo_depth": len(self.undo_stack),
                 # ponytail: first 32 only; enough to pick from in the playground
                 "samples": [
-                    {"label": str(label), "values": values}
+                    {"label": str(label), "values": values + [0.0] * self.added_io()[0]}
                     for label, values in zip(
                         self.meta.get("sample_labels", [])[:32],
                         self.meta["eval_inputs"][:32].tolist() if "eval_inputs" in self.meta else [],

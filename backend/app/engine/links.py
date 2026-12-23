@@ -58,3 +58,29 @@ def order_layers(names: List[str], inserts: List[Dict[str, Any]]) -> List[str]:
             names.remove(ins["name"])
             names.insert(names.index(ins["before"]), ins["name"])
     return names
+
+
+def _resized(layer: nn.Linear, n_in: int, n_out: int) -> nn.Linear:
+    """A bigger copy of a layer; every new weight and bias is zero."""
+    new = nn.Linear(n_in, n_out, bias=layer.bias is not None).to(layer.weight.device, layer.weight.dtype)
+    with torch.no_grad():
+        new.weight.zero_()
+        new.weight[: layer.out_features, : layer.in_features] = layer.weight
+        if layer.bias is not None:
+            new.bias.zero_()
+            new.bias[: layer.out_features] = layer.bias
+    return new.eval()
+
+
+def grow_layers(model: nn.Module, layer: str, next_layer: str, count: int) -> None:
+    """Adds `count` outputs to `layer` and matching inputs to `next_layer`. Either name may be None."""
+    for name, is_source in ((layer, True), (next_layer, False)):
+        if name is None:
+            continue
+        parent, _, leaf = name.rpartition(".")
+        holder = model.get_submodule(parent) if parent else model
+        old = holder._modules[leaf]
+        if not isinstance(old, nn.Linear):
+            raise ValueError(f"Neurons can only be added to Linear layers, and '{name}' is not one.")
+        n_in, n_out = old.in_features, old.out_features
+        holder._modules[leaf] = _resized(old, n_in if is_source else n_in + count, n_out + count if is_source else n_out)

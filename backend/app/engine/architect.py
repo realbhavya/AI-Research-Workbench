@@ -99,6 +99,7 @@ ALLOWED_SCRIPT_METHODS = {
     "set_link",
     "insert_layer",
     "remove_layer",
+    "add_neurons",
     "apply_dormancy",
     "set_steering_vector",
     "remove_steering_vector",
@@ -961,6 +962,8 @@ def apply_architecture_code(
         )
     if session.inserts:
         raise ValueError("Remove the layers added on arrows before applying new architecture code.")
+    if any(s.get("op") == "grow" for s in session.slices):
+        raise ValueError("Undo the added neurons before applying new architecture code.")
 
     validation = dry_run_validate(
         session,
@@ -1364,7 +1367,7 @@ def export_standalone_package(
         "task": session.meta.get("task"),
         "arch_family": session.meta.get("arch_family"),
         "editable_full_module": not is_lm,
-        "input_shape": list(sample_x.shape),
+        "input_shape": list(sample_x.shape[:-1]) + [sample_x.shape[-1] + session.added_io()[0]],
         "input_dtype": dtype_str,
         "default_prompt": session.meta.get("default_prompt"),
         "precision_map": dict(session.precision_map),

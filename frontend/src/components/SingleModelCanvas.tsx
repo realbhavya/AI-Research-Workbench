@@ -11,7 +11,8 @@ import ReactFlow, {
   type NodeProps,
   type OnConnectStartParams,
 } from "reactflow";
-import { api, type InferResponse } from "../api";
+import { api, type InferResponse, type Injection, type NeuronRef } from "../api";
+import { NeuronView } from "./NeuronView";
 import { useInteractiveGraph } from "./flowHooks";
 import { ArrowPanel, type ModelChange } from "./ArrowPanel";
 import { edgeTypes } from "./MultiModelCanvas";
@@ -243,14 +244,18 @@ const Graph: React.FC<{
   );
 };
 
+const numbers = (text: string) => text.split(/[\s,]+/).filter(Boolean).map(Number);
+
 /** Type an input, see the output, and see which layers fired. */
 const Playground: React.FC<{
   modelId: string;
   zoom0: Zoom0Response;
   result: InferResponse | null;
   onResult: (r: InferResponse | null) => void;
+  inject: Injection[];
+  probe: NeuronRef[];
   notify: Props["notify"];
-}> = ({ modelId, zoom0, result, onResult, notify }) => {
+}> = ({ modelId, zoom0, result, onResult, inject, probe, notify }) => {
   const isText = zoom0.task === "causal_lm";
   const [text, setText] = useState(() =>
     isText ? "The capital of France is" : (zoom0.samples[1] ?? zoom0.samples[0])?.values.join(", ") ?? ""
@@ -259,10 +264,8 @@ const Playground: React.FC<{
 
   const run = async (input: string) => {
     try {
-      const body = isText
-        ? { prompt: input }
-        : { values: input.split(/[\s,]+/).filter(Boolean).map(Number) };
-      onResult(await api.infer(modelId, body));
+      const body = isText ? { prompt: input } : { values: numbers(input) };
+      onResult(await api.infer(modelId, { ...body, inject, probe }));
       ran.current = true;
     } catch (err) {
       onResult(null);
@@ -271,9 +274,24 @@ const Playground: React.FC<{
   };
 
   // After an edit to the model, show the new result for the same input.
+  // When inputs were added or removed, the box grows or shrinks with them.
+  const width = zoom0.nodes[0]?.in_features ?? 0;
+  const lastWidth = useRef(width);
   useEffect(() => {
-    if (ran.current) run(text);
+    let input = text;
+    if (!isText && width !== lastWidth.current) {
+      const v = numbers(text);
+      input = Array.from({ length: width }, (_, k) => v[k] ?? 0).join(", ");
+      setText(input);
+    }
+    lastWidth.current = width;
+    if (ran.current) run(input);
   }, [zoom0]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Injecting or reading a neuron runs the current input straight away.
+  useEffect(() => {
+    if (ran.current || inject.length || probe.length) run(text);
+  }, [inject, probe]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <form
@@ -319,6 +337,17 @@ const Playground: React.FC<{
           {JSON.stringify(o.label).slice(1, -1)} · {(o.prob * 100).toFixed(1)}%
         </span>
       ))}
+      {result?.extra_outputs.map((v, i) => (
+        <span key={`x${i}`} className="badge amber" title="Raw value of an output you added. Not part of the prediction.">
+          new output {i + 1}: {v}
+        </span>
+      ))}
+      {result?.probes.map((p) => (
+        <span key={`${p.layer}:${p.neuron}`} className="badge purple" title="A neuron you are reading (value before the activation function)">
+          {p.layer} #{p.neuron}: {p.value}
+        </span>
+      ))}
+      {inject.length > 0 && <span className="badge red" title="Values you are injecting into this run">{inject.length} injected</span>}
     </form>
   );
 };
@@ -410,7 +439,22 @@ export const SingleModelCanvas: React.FC<Props> = ({
   notify,
 }) => {
   const [infer, setInfer] = useState<InferResponse | null>(null);
-  useEffect(() => setInfer(null), [modelId]);
+  const [view, setView] = useState<"layers" | "neurons">("layers");
+  const [inject, setInject] = useState<Injection[]>([]);
+  const [probe, setProbe] = useState<NeuronRef[]>([]);
+  useEffect(() => {
+    setInfer(null);
+    setInject([]);
+    setProbe([]);
+  }, [modelId]);
+
+  // Undo can remove a neuron that was being injected or read; forget it.
+  useEffect(() => {
+    if (!zoom0) return;
+    const exists = (r: NeuronRef) => r.neuron < (zoom0.nodes.find((n) => n.id === r.layer)?.out_features ?? 0);
+    setInject((all) => (all.every(exists) ? all : all.filter(exists)));
+    setProbe((all) => (all.every(exists) ? all : all.filter(exists)));
+  }, [zoom0]);
 
   const change: ModelChange = async (run, done) => {
     try {
@@ -467,7 +511,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
                   )}
                 </div>
                 {act && (
-                  <div title={`Average strength ${act.mean_abs} for your input. First neurons: ${act.values.join(", ")}`}>
+                  <div title={`Average strength ${act.mean_abs} for your input. First neurons: ${act.values.slice(0, 16).join(", ")}`}>
                     <div className="dim">fired {act.mean_abs.toFixed(3)}</div>
                     <div className="bar-track" style={{ flex: "none" }}>
                       <div className="bar-fill ok" style={{ width: `${fired(n.id) * 100}%` }} />
@@ -597,6 +641,12 @@ export const SingleModelCanvas: React.FC<Props> = ({
         </div>
 
         <div className="row">
+          {zoom === 0 && (
+            <div className="seg-group">
+              <button className={`seg-btn ${view === "layers" ? "active" : ""}`} onClick={() => setView("layers")}>Layers</button>
+              <button className={`seg-btn ${view === "neurons" ? "active" : ""}`} onClick={() => setView("neurons")}>Neurons</button>
+            </div>
+          )}
           {zoom0 && (
             <span className="dim mono">
               {zoom0.total_params.toLocaleString()} / {zoom0.base_total_params.toLocaleString()} params
@@ -614,8 +664,21 @@ export const SingleModelCanvas: React.FC<Props> = ({
       <div className="canvas-body">
         {zoom === 0 && zoom0 && zoom0.model_id === modelId && (
           <div className="graph-pane">
-            <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} notify={notify} />
+            <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} inject={inject} probe={probe} notify={notify} />
             <div className="graph-area">
+              {view === "neurons" ? (
+              <NeuronView
+                key={modelId}
+                modelId={modelId}
+                zoom0={zoom0}
+                infer={infer}
+                inject={inject}
+                probe={probe}
+                onInject={setInject}
+                onProbe={setProbe}
+                change={change}
+              />
+              ) : (
               <Graph
                 key={`${modelId}:${zoom0.nodes.map((n) => n.id).join()}`} // a new layout when layers are added or removed
                 nodes={rfData.nodes}
@@ -641,6 +704,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
                   onZoomChange(1);
                 }}
               />
+              )}
             </div>
           </div>
         )}

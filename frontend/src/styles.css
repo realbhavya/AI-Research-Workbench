@@ -1685,3 +1685,32 @@ aside.pane {
 .wiring { flex-shrink: 0; }
 .wiring .wire { cursor: pointer; }
 .wiring text { fill: currentColor; font-size: 9px; opacity: 0.7; }
+
+/* Model tab: neuron view */
+.neuron-view { display: flex; flex-direction: column; min-height: 0; }
+.neuron-legend { padding: 6px 10px; font-size: 11px; gap: 12px; align-items: center; }
+.neuron-legend .key { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--accent); }
+.neuron-legend .k-input { border-color: var(--green); }
+.neuron-legend .k-output { border-color: #f59e0b; }
+.neuron-scroll { flex: 1; min-height: 0; overflow: auto; }
+.neuron-view svg { display: block; color: var(--text); }
+.neuron circle { fill: var(--bg-node); stroke: var(--accent); stroke-width: 2; }
+.neuron.input circle { stroke: var(--green); }
+.neuron.output circle { stroke: #f59e0b; }
+.neuron.added circle { stroke-dasharray: 3 2; }
+.neuron.probed circle { fill: var(--purple); }
+.neuron.injected circle { fill: #b91c1c; }
+.neuron.chosen circle { stroke-width: 4; }
+.neuron { cursor: pointer; }
+.neuron-view text.index { opacity: 1; }
+.neuron-view text.value {
+  font-size: 10px; opacity: 1; font-family: var(--font-mono, monospace);
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3px;
+}
+.neuron-view text.col-title { font-size: 11px; font-weight: 600; opacity: 1; }
+.neuron-foot { position: relative; height: 150px; }
+.neuron-foot > div {
+  position: absolute; top: 0; transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 4px; white-space: nowrap;
+}
+.neuron-panel { bottom: auto; max-height: calc(100% - 16px); width: 260px; }

@@ -45,9 +45,20 @@ import type {
 
 const BASE = "/api";
 
+export interface NeuronRef {
+  layer: string;
+  neuron: number;
+}
+export interface Injection extends NeuronRef {
+  value: number;
+  mode: "add" | "set";
+}
 export interface InferResponse {
   outputs: { label: string; prob: number }[];
   layers: Record<string, { mean_abs: number; values: number[] }>;
+  input: number[] | null;
+  extra_outputs: number[];
+  probes: (NeuronRef & { value: number })[];
 }
 export interface HfModel {
   repo_id: string;
@@ -99,7 +110,7 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   undo: (modelId: string) =>
     req<{ status: string; undo_depth: number }>(`/models/${encodeURIComponent(modelId)}/undo`, { method: "POST" }),
-  infer: (modelId: string, body: { values?: number[]; prompt?: string }) =>
+  infer: (modelId: string, body: { values?: number[]; prompt?: string; inject?: Injection[]; probe?: NeuronRef[] }) =>
     req<InferResponse>(`/models/${encodeURIComponent(modelId)}/infer`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -150,6 +161,11 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
+  addNeurons: (modelId: string, payload: { where: string; count?: number; run_eval?: boolean }) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/surgery/neurons/add`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   setLink: (
     modelId: string,
     payload: { layer: string; scale?: number; prune?: number; cut?: boolean; bypass?: boolean; run_eval?: boolean }

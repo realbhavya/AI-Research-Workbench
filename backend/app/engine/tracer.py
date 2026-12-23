@@ -1225,6 +1225,8 @@ def run_infer(
     session: ModelSession,
     values: Optional[List[float]] = None,
     prompt: Optional[str] = None,
+    inject: Optional[List[Dict[str, Any]]] = None,
+    probe: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Runs one user-supplied input and reports the output and how strongly each layer fired."""
     task = session.meta["task"]
@@ -1232,12 +1234,41 @@ def run_infer(
     if task == "causal_lm":
         inp, _ = _tokenize_single(session, prompt or session.meta["default_prompt"], dev)
     else:
-        dim = int(session.meta["input_dim"])
+        dim = int(session.meta["input_dim"]) + session.added_io()[0]
         if values is None or len(values) != dim or not all(math.isfinite(v) for v in values):
             raise ValueError(f"Enter exactly {dim} numbers.")
         inp = torch.tensor([values], dtype=torch.float32).to(dev)
 
-    logits, _, captured = _capture_activations(session, inp, session.layer_names)
+    def _width(layer: str, neuron: int) -> None:
+        if layer not in session.layer_names:
+            raise KeyError(f"Layer '{layer}' not found.")
+        width = get_layer_dims(get_module(session.active_model, layer))[1]
+        if not 0 <= neuron < width:
+            raise ValueError(f"'{layer}' has neurons 0 to {width - 1}, not {neuron}.")
+
+    for item in probe or []:
+        _width(item["layer"], item["neuron"])
+
+    # Temporary: these hooks only exist for this one run; the model is not changed.
+    handles = []
+    try:
+        for item in inject or []:
+            _width(item["layer"], item["neuron"])
+            if not math.isfinite(item["value"]):
+                raise ValueError("Injected values must be finite numbers.")
+
+            def _inject(_m: Any, _inp: Any, out: Any, spec: Dict[str, Any] = item) -> Any:
+                t = (out[0] if isinstance(out, tuple) else out).clone()
+                n = spec["neuron"]
+                t[..., n] = spec["value"] if spec["mode"] == "set" else t[..., n] + spec["value"]
+                return (t,) + out[1:] if isinstance(out, tuple) else t
+
+            handles.append(get_module(session.active_model, item["layer"]).register_forward_hook(_inject))
+        logits, _, captured = _capture_activations(session, inp, session.layer_names)
+    finally:
+        for h in handles:
+            h.remove()
+
     if task == "causal_lm":
         outputs = [
             {"label": d["token"], "prob": d["prob"]}
@@ -1259,6 +1290,19 @@ def run_infer(
         last = act.reshape(-1, act.shape[-1])[-1]  # last token, or the single sample
         layers[name] = {
             "mean_abs": round(float(last.abs().mean().item()), 5),
-            "values": [round(float(v), 4) for v in last[:16].tolist()],
+            "values": [round(float(v), 4) for v in last[:1024].tolist()],
         }
-    return {"outputs": outputs, "layers": layers}
+
+    def _value(layer: str, neuron: int) -> float:
+        act = captured[layer]
+        return round(float(act.reshape(-1, act.shape[-1])[-1][neuron]), 4)
+
+    new_out = session.added_io()[1]
+    return {
+        "outputs": outputs,
+        "layers": layers,
+        "input": values if task != "causal_lm" else None,
+        "extra_outputs": layers[session.layer_names[-1]]["values"][-new_out:] if new_out else [],
+        "probes": [{"layer": p["layer"], "neuron": p["neuron"], "value": _value(p["layer"], p["neuron"])}
+                   for p in probe or []],
+    }

@@ -33,6 +33,42 @@ const Release: React.FC<{
   );
 };
 
+/** Set, mute or restore one connection. */
+export const LineEditor: React.FC<{
+  modelId: string;
+  layer: string;
+  edge: { out_idx: number; in_idx: number; weight: number };
+  change: ModelChange;
+}> = ({ modelId, layer, edge, change }) => {
+  const [text, setText] = useState(() => String(Number(edge.weight.toFixed(5))));
+  const { out_idx, in_idx } = edge;
+  const mute = (mode: "soft_mute" | "restore") =>
+    change(
+      () => api.editEdge(modelId, { layer, out_idx, in_idx, mode, run_eval: true }),
+      mode === "restore" ? "Connection restored." : "Connection muted."
+    );
+  const setWeight = () => {
+    const value = Number(text);
+    if (text.trim() === "" || !Number.isFinite(value)) return;
+    change(
+      () => api.editParam(modelId, { layer, param: "weight", index: [out_idx, in_idx], value, run_eval: true }),
+      "Weight changed."
+    );
+  };
+  return (
+    <div className="arrow-section">
+      <strong className="mono">in {in_idx} → out {out_idx}</strong>
+      <div className="row">
+        <input className="input mono" style={{ width: 100 }} value={text} aria-label="Weight"
+          onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && setWeight()} />
+        <button className="btn btn-sm btn-primary" onClick={setWeight}>Set</button>
+        <button className="btn btn-sm btn-warn" onClick={() => mute("soft_mute")}>Mute</button>
+        <button className="btn btn-sm" onClick={() => mute("restore")}>Restore</button>
+      </div>
+    </div>
+  );
+};
+
 /** Neuron-to-neuron lines for the weights an arrow stands for. */
 const Wiring: React.FC<{
   modelId: string;
@@ -44,7 +80,6 @@ const Wiring: React.FC<{
   const [data, setData] = useState<Zoom2Response | null>(null);
   const [picked, setPicked] = useState<{ o: number; i: number } | null>(null);
   const [hover, setHover] = useState<{ side: "in" | "out"; index: number } | null>(null);
-  const [text, setText] = useState("");
 
   useEffect(() => {
     let live = true;
@@ -66,25 +101,6 @@ const Wiring: React.FC<{
   const height = y(Math.max(ins.length, outs.length) - 1) + 14;
   const peak = Math.max(1e-8, ...data.edges.map((e) => Math.abs(e.weight)));
   const sel = picked && data.edges.find((e) => e.out_idx === picked.o && e.in_idx === picked.i);
-
-  const pick = (o: number, i: number, weight: number) => {
-    setPicked({ o, i });
-    setText(String(Number(weight.toFixed(5))));
-  };
-  const edit = (mode: "soft_mute" | "restore") =>
-    sel &&
-    change(
-      () => api.editEdge(modelId, { layer, out_idx: sel.out_idx, in_idx: sel.in_idx, mode, run_eval: true }),
-      mode === "restore" ? "Connection restored." : "Connection muted."
-    ).then(() => setPicked(null));
-  const setWeight = () => {
-    const value = Number(text);
-    if (!sel || text.trim() === "" || !Number.isFinite(value)) return;
-    change(
-      () => api.editParam(modelId, { layer, param: "weight", index: [sel.out_idx, sel.in_idx], value, run_eval: true }),
-      "Weight changed."
-    );
-  };
 
   const pager = (side: "in" | "out", total: number) =>
     total > SIDE && (
@@ -108,7 +124,7 @@ const Wiring: React.FC<{
           const hidden = hover && (hover.side === "in" ? e.in_idx : e.out_idx) !== hover.index;
           return (
             <g key={`${e.out_idx}:${e.in_idx}`} className="wire" style={{ opacity: hidden ? 0.08 : 1 }}
-              onClick={() => pick(e.out_idx, e.in_idx, e.weight)}>
+              onClick={() => setPicked({ o: e.out_idx, i: e.in_idx })}>
               <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="transparent" strokeWidth={7} />
               <line x1={x1} y1={y1} x2={x2} y2={y2}
                 stroke={chosen ? "var(--green)" : e.is_zero ? "var(--border-strong)" : e.weight > 0 ? "#f59e0b" : "#3b82f6"}
@@ -132,16 +148,8 @@ const Wiring: React.FC<{
         {pager("out", outTotal)}
       </div>
       {sel ? (
-        <div className="arrow-section">
-          <strong className="mono">in {sel.in_idx} → out {sel.out_idx}</strong>
-          <div className="row">
-            <input className="input mono" style={{ width: 100 }} value={text} aria-label="Weight"
-              onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && setWeight()} />
-            <button className="btn btn-sm btn-primary" onClick={setWeight}>Set</button>
-            <button className="btn btn-sm btn-warn" onClick={() => edit("soft_mute")}>Mute</button>
-            <button className="btn btn-sm" onClick={() => edit("restore")}>Restore</button>
-          </div>
-        </div>
+        <LineEditor key={`${sel.out_idx}:${sel.in_idx}:${sel.weight}`} modelId={modelId} layer={layer}
+          edge={sel} change={change} />
       ) : (
         <div className="dim">Click a line to change that one connection.</div>
       )}

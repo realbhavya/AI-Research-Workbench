@@ -250,7 +250,25 @@ class ExportPackageRequest(BaseModel):
     export_name: Optional[str] = None
 
 
+class NeuronRef(BaseModel):
+    layer: str
+    neuron: int
+
+
+class Injection(NeuronRef):
+    value: float
+    mode: Literal["add", "set"] = "add"
+
+
+class AddNeuronsRequest(BaseModel):
+    where: str
+    count: int = 1
+    run_eval: bool = False
+
+
 class InferRequest(BaseModel):
+    inject: List[Injection] = Field(default_factory=list, max_length=32)
+    probe: List[NeuronRef] = Field(default_factory=list, max_length=32)
     values: Optional[List[float]] = Field(None, max_length=4096)
     prompt: Optional[str] = Field(None, max_length=4000)
 

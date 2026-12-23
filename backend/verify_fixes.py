@@ -13,6 +13,9 @@ c = TestClient(app, raise_server_exceptions=False)
 X = torch.tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.]])
 
 
+from app.engine.diff import run_eval_diff
+
+
 def load(mid, key="xor_mlp", **extra):
     r = c.post("/models/load", json={"model_key": key, "model_id": mid, "device": "cpu", **extra})
     assert r.status_code == 200, r.text
@@ -272,6 +275,83 @@ want = lm_logits()
 post("/models/t/branches/checkout", name="main")
 post("/models/t/branches/checkout", name="lmarrows")
 assert torch.allclose(lm_logits(), want, atol=1e-6), "causal LM branch differs"
+
+# -------- neurons: inject, read and add --------
+m = load("n")
+with torch.no_grad():
+    before = m.active_model(X).clone()
+plain = post("/models/n/infer", values=[1, 0])
+poked = post("/models/n/infer", values=[1, 0], inject=[{"layer": "fc2", "neuron": 0, "value": 5, "mode": "set"}],
+             probe=[{"layer": "fc2", "neuron": 0}, {"layer": "fc1", "neuron": 1}])
+assert poked["probes"][0]["value"] == 5 and poked["probes"][1]["value"] == plain["layers"]["fc1"]["values"][1]
+assert post("/models/n/infer", values=[1, 0]) == plain, "injection must only affect its own run"
+post("/models/n/infer", 400, values=[1, 0], probe=[{"layer": "fc2", "neuron": 6}])
+
+
+def same_answers():
+    with torch.no_grad():
+        out = m.active_model(X)
+    assert torch.allclose(out, before, atol=1e-6), (out, before)
+
+
+post("/models/n/surgery/neurons/add", where="input")
+post("/models/n/surgery/neurons/add", where="fc1", count=2)
+post("/models/n/surgery/neurons/add", where="fc3")
+same_answers()
+g = c.get("/models/n/graph?zoom=0").json()
+assert (g["new_inputs"], g["new_outputs"]) == (1, 1) and g["nodes"][0]["in_features"] == 3 and g["nodes"][1]["in_features"] == 8
+assert g["samples"] and len(g["samples"][0]["values"]) == 3
+grown = post("/models/n/infer", values=[1, 0, 1])
+assert grown["outputs"] == plain["outputs"] and grown["extra_outputs"] == [0.0]
+post("/models/n/infer", 400, values=[1, 0])
+# wire the new input into a neuron: the answer for a non-zero value changes, built-in samples don't
+post("/models/n/surgery/edit", layer="fc1", param="weight", index=[0, 2], value=3.0)
+assert post("/models/n/infer", values=[1, 0, 1])["layers"]["fc1"]["values"][0] != post("/models/n/infer", values=[1, 0, 0])["layers"]["fc1"]["values"][0]
+same_answers()
+post("/models/n/surgery/edge", layer="fc1", out_idx=0, in_idx=2, mode="restore")
+assert m.active_model.fc1.weight[0, 2] == 0
+post("/models/n/surgery/dormancy", layer="fc1", neuron_indices=[6], mode="soft_mute")
+post("/models/n/surgery/dormancy", layer="fc1", neuron_indices=[6], mode="active")
+same_answers()
+run_eval_diff(m)
+export_path = Path(post("/models/n/export", export_name="n_pkg")["path"])
+code = (export_path / "infer.py").read_text(encoding="utf-8") + "\ntorch.save(out, 'out.pt')\n"
+(export_path / "check.py").write_text(code, encoding="utf-8")
+subprocess.run([sys.executable, "check.py"], cwd=export_path, check=True, capture_output=True)
+assert torch.load(export_path / "out.pt").shape[-1] == 2
+post("/models/n/branches/commit", name="grown")
+post("/models/n/undo")
+post("/models/n/branches/checkout", name="main")
+assert m.active_model.fc1.in_features == 2 and m.added_io() == (0, 0)
+same_answers()
+post("/models/n/branches/checkout", name="grown")
+assert m.active_model.fc1.weight.shape == (8, 3) and m.added_io() == (1, 1)
+same_answers()
+post("/models/n/branches/checkout", name="main")
+post("/models/n/script/run", script='session.add_neurons("input", 2)\nsession.add_neurons("fc3")')
+assert m.added_io() == (2, 1)
+same_answers()
+post("/models/n/undo")
+assert m.added_io() == (0, 0)
+
+# together with an inserted layer and a physically sliced one
+post("/models/n/surgery/layer/insert", before="fc2")
+post("/models/n/surgery/dormancy", layer="fc2", neuron_indices=[0], mode="physical_slice")
+with torch.no_grad():
+    before = m.active_model(X).clone()
+for where in ("input", "fc1", m.layer_names[1], "fc2", "fc3"):
+    post("/models/n/surgery/neurons/add", where=where)
+    same_answers()
+post("/models/n/branches/commit", name="mixed")
+post("/models/n/branches/checkout", name="main")
+post("/models/n/branches/checkout", name="mixed")
+same_answers()
+run_eval_diff(m)
+
+# refusals
+post("/models/n/surgery/neurons/add", 400, where="nope")
+post("/models/n/surgery/neurons/add", 400, where="fc1", count=99)
+post("/models/t/surgery/neurons/add", 400, where="input")
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

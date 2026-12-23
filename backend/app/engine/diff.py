@@ -67,33 +67,22 @@ def _weight_diagnostics(session: ModelSession) -> Dict[str, Any]:
             l2 = float(ew.norm().item())
             max_abs = float(ew.abs().max().item())
             is_sliced = True
-        elif ew.shape == bw.shape:
-            diff_w = ew - bw
-            l2 = float(diff_w.norm().item())
-            max_abs = float(diff_w.abs().max().item())
-            is_sliced = False
-        elif (
-            ew.shape[0] <= bw.shape[0]
-            and ew.shape[1] <= bw.shape[1]
-            and len(session.orig_out_map.get(name, [])) == ew.shape[0]
-            and len(session.orig_in_map.get(name, [])) == ew.shape[1]
-            and max(session.orig_out_map[name], default=-1) < bw.shape[0]
-            and max(session.orig_in_map[name], default=-1) < bw.shape[1]
-        ):
-            out_idx = torch.tensor(session.orig_out_map[name], dtype=torch.long)
-            in_idx = torch.tensor(session.orig_in_map[name], dtype=torch.long)
-            bw_sub = bw[out_idx][:, in_idx]
-            diff_w = ew - bw_sub
-            l2 = float(diff_w.norm().item())
-            max_abs = float(diff_w.abs().max().item())
-            is_sliced = True
         else:
-            mo = min(bw.shape[0], ew.shape[0])
-            mi = min(bw.shape[1], ew.shape[1])
-            diff_w = ew[:mo, :mi] - bw[:mo, :mi]
+            # compare each current weight with the original one it came from; new ones compare with zero
+            outs = session.orig_out_map.get(name, [])
+            ins = session.orig_in_map.get(name, [])
+            if len(outs) != ew.shape[0] or len(ins) != ew.shape[1]:
+                outs, ins = list(range(ew.shape[0])), list(range(ew.shape[1]))
+            rows = [(k, o) for k, o in enumerate(outs) if 0 <= o < bw.shape[0]]
+            cols = [(k, i) for k, i in enumerate(ins) if 0 <= i < bw.shape[1]]
+            ref = torch.zeros_like(ew)
+            if rows and cols:
+                ref[torch.tensor([k for k, _ in rows])[:, None], torch.tensor([k for k, _ in cols])] = (
+                    bw[torch.tensor([o for _, o in rows])][:, torch.tensor([i for _, i in cols])])
+            diff_w = ew - ref
             l2 = float(diff_w.norm().item())
             max_abs = float(diff_w.abs().max().item())
-            is_sliced = True
+            is_sliced = ew.shape != bw.shape
 
         total_l2_sq += l2 * l2
         layer_deltas.append(
@@ -134,10 +123,10 @@ def _activation_cosine_diff(
         ea = edit_acts[name]
         if ea.shape != ba.shape and ea.shape[:-1] == ba.shape[:-1]:
             idx_list = session.orig_out_map.get(name, [])
-            if len(idx_list) == ea.shape[-1] and max(idx_list, default=-1) < ba.shape[-1]:
+            if len(idx_list) == ea.shape[-1]:
+                keep = [k for k, o in enumerate(idx_list) if 0 <= o < ba.shape[-1]]
                 scattered = torch.zeros_like(ba)
-                idx = torch.tensor(idx_list, dtype=torch.long)
-                scattered[..., idx] = ea
+                scattered[..., torch.tensor([idx_list[k] for k in keep], dtype=torch.long)] = ea[..., keep]
                 ea_cmp = scattered
             else:
                 m = min(ba.shape[-1], ea.shape[-1])
