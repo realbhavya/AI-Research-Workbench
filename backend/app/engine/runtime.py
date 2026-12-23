@@ -895,32 +895,60 @@ class ModelSession:
         return {"layer": layer, "link": link}
 
     def set_block(
-        self, block: int, head: Optional[int] = None, scale: Optional[float] = None, skip: Optional[bool] = None
+        self, block: int, head: Optional[int] = None, scale: Optional[float] = None, skip: Optional[bool] = None,
+        attention: Optional[bool] = None, mlp: Optional[bool] = None, norm: Optional[str] = None,
+        norm_on: Optional[bool] = None, activation: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Scales one attention head (0 switches it off), or skips a whole block."""
+        """Switches inside one Transformer block: head strength (0 is off), skipping the block,
+        turning attention, the MLP or a normalisation off, and changing the MLP's activation."""
+        given = {k: v for k, v in (("head", head), ("scale", scale), ("skip", skip), ("attention", attention),
+                                   ("mlp", mlp), ("norm", norm), ("norm_on", norm_on),
+                                   ("activation", activation)) if v is not None}
         blocks = llm.find_blocks(self.active_model)
         if not 0 <= block < len(blocks):
             raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
-        edit = self.blocks.get(str(block), {})
-        heads = dict(edit.get("heads", {}))
-        skipped = edit.get("skip", False) if skip is None else bool(skip)
+        here = blocks[block]
+        edit = copy.deepcopy(self.blocks.get(str(block), {}))
+        heads = edit.pop("heads", {})
         if head is not None or scale is not None:
             if head is None or scale is None:
                 raise ValueError("Give both a head and a scale.")
-            if not 0 <= head < blocks[block].heads:
-                raise ValueError(f"Heads are numbered 0 to {blocks[block].heads - 1}.")
+            if not 0 <= head < here.heads:
+                raise ValueError(f"Heads are numbered 0 to {here.heads - 1}.")
             if not -5.0 <= float(scale) <= 5.0:
                 raise ValueError("scale must be between -5 and 5.")
             if float(scale) == 1.0:
                 heads.pop(str(head), None)
             else:
                 heads[str(head)] = float(scale)
-        if heads or skipped:
-            self.blocks[str(block)] = {"heads": heads, "skip": skipped}
+        edit["heads"] = heads
+        if skip is not None:
+            edit["skip"] = bool(skip)
+        if attention is not None:
+            edit["attn_off"] = not attention
+        if mlp is not None:
+            if llm.mlp_of(here) is None:
+                raise ValueError("This model family keeps no separate MLP module to switch off.")
+            edit["mlp_off"] = not mlp
+        if norm is not None or norm_on is not None:
+            if norm not in llm.norm_names(here) or norm_on is None:
+                raise ValueError(f"Give norm_on and one of: {', '.join(llm.norm_names(here)) or 'none here'}.")
+            off = set(edit.get("norm_off", []))
+            off.discard(norm) if norm_on else off.add(norm)
+            edit["norm_off"] = sorted(off)
+        if activation is not None:
+            if activation != "original" and activation not in llm.ACTIVATIONS:
+                raise ValueError(f"Choose original or one of: {', '.join(llm.ACTIVATIONS)}.")
+            if llm.activation_of(here) is None:
+                raise ValueError("This model's MLP activation can't be swapped.")
+            edit["activation"] = "" if activation == "original" else activation
+        edit = {k: v for k, v in edit.items() if v}
+        if edit:
+            self.blocks[str(block)] = edit
         else:
             self.blocks.pop(str(block), None)
         self._install_hooks()
-        args = f"head={head!r}, scale={scale!r}" if head is not None else f"skip={skipped!r}"
+        args = ", ".join(f"{k}={v!r}" for k, v in given.items())
         self.script_lines.append(f"session.set_block({block}, {args})")
         return {"block": block, "edit": self.blocks.get(str(block))}
 

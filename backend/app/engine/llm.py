@@ -2,7 +2,8 @@
 
 Everything is a run-time hook, like the arrow controls in links.py: the model's own weights and
 layer names never change.
-`edits` is {block number (str): {"skip": bool, "heads": {head number (str): scale}}}.
+`edits` is {block number (str): {"skip": bool, "heads": {head number (str): scale},
+"attn_off": bool, "mlp_off": bool, "norm_off": [names], "activation": name}}; all optional.
 `additions` is [{"id", "type", "block", "strength", "seed"}]; each part lives beside the model.
 Only torch is imported here: exported packages ship a copy of this file.
 """
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 ATTENTION = ("attn", "self_attn", "attention")
 OUTPUT_PROJECTION = ("c_proj", "o_proj", "out_proj", "dense")
 MAX_TOKENS = 512
+ACTIVATIONS = {"gelu": F.gelu, "relu": F.relu, "silu": F.silu, "tanh": torch.tanh, "none": lambda x: x}
 
 
 class Block(NamedTuple):
@@ -93,6 +95,33 @@ def skip_block(_mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
     return (hidden,) + out[1:] if isinstance(out, tuple) else hidden
 
 
+def norm_names(block: Block) -> List[str]:
+    return [name for name, mod in block.module.named_children() if "Norm" in type(mod).__name__]
+
+
+def mlp_of(block: Block) -> Any:
+    mlp = getattr(block.module, "mlp", None)
+    return mlp if isinstance(mlp, nn.Module) else None
+
+
+def activation_of(block: Block) -> Any:
+    """The MLP's activation module, or None if it isn't one that can be swapped."""
+    return next((m for n in ("act", "act_fn", "activation_fn")
+                 if isinstance(m := getattr(mlp_of(block), n, None), nn.Module)), None)
+
+
+def _silence(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+    return _with_first(out, torch.zeros_like(_first(out)))
+
+
+def _let_through(_mod: nn.Module, inp: Any, _out: Any) -> Any:
+    return inp[0]
+
+
+def _instead(fn: Any):
+    return lambda _mod, inp, _out: fn(inp[0])
+
+
 def install(
     model: nn.Module, edits: Dict[str, Any], additions: List[Dict[str, Any]] = (), parts: Dict[str, nn.Module] = None
 ) -> List[Any]:
@@ -106,6 +135,14 @@ def install(
             handles.append(block.proj.register_forward_pre_hook(scale_heads(head_width(block), edit["heads"])))
         if edit.get("skip"):
             handles.append(block.module.register_forward_hook(skip_block, with_kwargs=True))
+        if edit.get("attn_off"):
+            handles.append(block.attention.register_forward_hook(_silence))
+        if edit.get("mlp_off"):
+            handles.append(mlp_of(block).register_forward_hook(_silence))
+        for name in edit.get("norm_off", []):
+            handles.append(getattr(block.module, name).register_forward_hook(_let_through))
+        if edit.get("activation"):
+            handles.append(activation_of(block).register_forward_hook(_instead(ACTIVATIONS[edit["activation"]])))
     # Registered after skips, so a part added to a skipped block still runs.
     for spec in additions:
         part, strength = parts[spec["id"]], spec["strength"]
@@ -312,6 +349,13 @@ def describe(session: Any) -> Dict[str, Any]:
             "heads": block.heads,
             "scales": [edit.get("heads", {}).get(str(h), 1.0) for h in range(block.heads)],
             "skipped": bool(edit.get("skip")),
+            "attn_off": bool(edit.get("attn_off")),
+            "has_mlp": mlp_of(block) is not None,
+            "mlp_off": bool(edit.get("mlp_off")),
+            "norms": norm_names(block),
+            "norm_off": edit.get("norm_off", []),
+            "has_activation": activation_of(block) is not None,
+            "activation": edit.get("activation", ""),
             "additions": [s for s in session.additions if s["block"] == i],
             "mlp_size": _mlp_size(model, block),
         })

@@ -34,6 +34,7 @@ export const BlocksView: React.FC<{
   const [target, setTarget] = useState<"lora" | "parts">("lora");
   const [progress, setProgress] = useState("");
   const stop = useRef(false);
+  const [open, setOpen] = useState<number[]>([]);
   // leaving the view or the model stops a training run after its current chunk
   useEffect(() => () => void (stop.current = true), []);
   const [fact, setFact] = useState<(FactResult & { prompt: string; answer: string }) | null>(null);
@@ -88,6 +89,16 @@ export const BlocksView: React.FC<{
     change(() => api.editParts(modelId, "layout", { order }), message);
   const positions = blocks.map((b) => b.index);
   const swapped = (a: number, b: number) => positions.map((i) => (i === a ? b : i === b ? a : i));
+
+  const set = (b: BlockInfo, payload: object, message: string) =>
+    change(() => api.setBlock(modelId, { block: b.index, ...payload }), `Block ${b.index}: ${message}.`);
+  const changed = (b: BlockInfo) => b.attn_off || b.mlp_off || b.norm_off.length > 0 || !!b.activation;
+  const onOff = (label: string, off: boolean, title: string, click: () => void) => (
+    <button key={label} type="button" className={`btn btn-sm ${off ? "btn-warn" : ""}`} aria-pressed={off}
+      title={title} onClick={click}>
+      {label} {off ? "off" : "on"}
+    </button>
+  );
 
   const partRow = (a: BlockInfo["additions"][number]) => (
     <div key={a.id} className="block-part">
@@ -271,7 +282,36 @@ export const BlocksView: React.FC<{
             {Object.entries(PARTS).filter(([type]) => type !== "lora").map(([type, label]) => <option key={type} value={type}>{label}</option>)}
             {b.mlp_size > 0 && <option value="widen">16 more MLP neurons (now {b.mlp_size})</option>}
           </select>
+          <button type="button" className={`icon-btn ${open.includes(b.index) ? "active" : ""}`}
+            aria-label={`Inside block ${b.index}`} aria-expanded={open.includes(b.index) || changed(b)}
+            title="Switches inside this block"
+            onClick={() => setOpen((o) => (o.includes(b.index) ? o.filter((i) => i !== b.index) : [...o, b.index]))}>
+            ⚙
+          </button>
         </div>
+        {(open.includes(b.index) || changed(b)) && (
+          <div className="block-part">
+            {onOff("attention", b.attn_off, "What attention adds in this block", () =>
+              set(b, { attention: b.attn_off }, `attention ${b.attn_off ? "on" : "off"}`))}
+            {b.has_mlp && onOff("MLP", b.mlp_off, "What the MLP adds in this block", () =>
+              set(b, { mlp: b.mlp_off }, `MLP ${b.mlp_off ? "on" : "off"}`))}
+            {b.norms.map((n) => {
+              const off = b.norm_off.includes(n);
+              return onOff(n, off, "Normalisation layer; off passes its input straight through", () =>
+                set(b, { norm: n, norm_on: off }, `${n} ${off ? "on" : "off"}`));
+            })}
+            {b.has_activation && (
+              <label className="row dim">
+                activation
+                <select className="select" style={{ width: 100 }} aria-label={`Block ${b.index} activation`}
+                  value={b.activation || "original"}
+                  onChange={(e) => set(b, { activation: e.target.value }, `activation ${e.target.value}`)}>
+                  {["original", "gelu", "relu", "silu", "tanh", "none"].map((a) => <option key={a}>{a}</option>)}
+                </select>
+              </label>
+            )}
+          </div>
+        )}
         {b.additions.map(partRow)}
         </React.Fragment>
       ))}

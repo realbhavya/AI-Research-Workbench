@@ -283,7 +283,7 @@ def get_blocks(model_id: str):
 @app.post("/models/{model_id}/blocks/set")
 def set_block(model_id: str, req: BlockRequest):
     return _block_change(model_id, req.run_eval,
-                         lambda s: s.set_block(req.block, head=req.head, scale=req.scale, skip=req.skip))
+                         lambda s: s.set_block(**req.model_dump(exclude={"run_eval"})))
 
 
 def _block_change(model_id: str, run_eval: bool, change):

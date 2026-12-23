@@ -233,7 +233,10 @@ export const api = {
   getBlocks: (modelId: string) =>
     req<{ blocks: BlockInfo[]; default_prompt: string; lora: BlockInfo["additions"][number] | null }>(`/models/${encodeURIComponent(modelId)}/blocks`),
 
-  setBlock: (modelId: string, payload: { block: number; head?: number; scale?: number; skip?: boolean }) =>
+  setBlock: (modelId: string, payload: {
+    block: number; head?: number; scale?: number; skip?: boolean; attention?: boolean; mlp?: boolean;
+    norm?: string; norm_on?: boolean; activation?: string;
+  }) =>
     req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/set`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -615,6 +618,13 @@ export interface BlockInfo {
   heads: number;
   scales: number[];
   skipped: boolean;
+  attn_off: boolean;
+  has_mlp: boolean;
+  mlp_off: boolean;
+  norms: string[];
+  norm_off: string[];
+  has_activation: boolean;
+  activation: string;
   additions: { id: string; type: string; strength: number; trained?: number }[];
   /** Neurons inside the block's MLP; 0 if it can't be widened. */
   mlp_size: number;

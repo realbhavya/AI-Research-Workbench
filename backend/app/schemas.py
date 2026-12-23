@@ -297,6 +297,11 @@ class BlockRequest(BaseModel):
     head: Optional[int] = None
     scale: Optional[float] = None
     skip: Optional[bool] = None
+    attention: Optional[bool] = None
+    mlp: Optional[bool] = None
+    norm: Optional[str] = None
+    norm_on: Optional[bool] = None
+    activation: Optional[str] = None
     run_eval: bool = False
 
 

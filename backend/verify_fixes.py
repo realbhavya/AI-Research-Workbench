@@ -749,6 +749,45 @@ for mid, folder in (("mg", three["three_gpt2"]), ("ml", three["three_llama"])):
     post(f"/models/{mid}/blocks/teach", examples=["The capital of France is Hello"], steps=1)
     post(f"/models/{mid}/blocks/layout", status=400, order=[1, 0])
 
+# -------- switches inside a block --------
+for mid, folder, norms, attn_name in (("wg", three["three_gpt2"], ["ln_1", "ln_2"], "attn"),
+                                      ("wl", three["three_llama"], ["input_layernorm", "post_attention_layernorm"], "self_attn")):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    clean = logits()
+    info = c.get(f"/models/{mid}/blocks").json()["blocks"][0]
+    assert info["norms"] == norms and info["has_mlp"] and info["has_activation"], info
+    seen = []
+    changes = [dict(attention=False), dict(mlp=False), dict(norm=norms[0], norm_on=False), dict(activation="tanh")]
+    undone = [dict(attention=True), dict(mlp=True), dict(norm=norms[0], norm_on=True), dict(activation="original")]
+    for on, off in zip(changes, undone):
+        post(f"/models/{mid}/blocks/set", block=1, **on)
+        seen.append(logits())
+        assert not torch.allclose(seen[-1], clean), (mid, on, "must change the output")
+        post(f"/models/{mid}/blocks/set", block=1, **off)
+        assert torch.equal(logits(), clean) and s.blocks == {}, (mid, off)
+    assert not torch.allclose(seen[0], seen[1])
+    for change in changes:
+        post(f"/models/{mid}/blocks/set", block=1, **change)
+    mixed = logits()
+    post(f"/models/{mid}/branches/commit", name="switched")
+    exported_says(s, mid, f"switch_{mid}")
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    post(f"/models/{mid}r/script/run", script="\n".join(s.script_lines))
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, mixed, atol=1e-6), "replay"
+    post(f"/models/{mid}/blocks/layout", order=[1, 0, 2])
+    assert list(s.blocks) == ["0"], "switches follow their block"
+    post(f"/models/{mid}/branches/checkout", name="switched")
+    assert torch.allclose(logits(), mixed), "branch reload"
+    for bad in (dict(norm="nope", norm_on=False), dict(activation="swish"), dict(norm=norms[0])):
+        post(f"/models/{mid}/blocks/set", status=400, block=0, **bad)
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 
