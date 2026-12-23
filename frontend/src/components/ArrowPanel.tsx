@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
+import { Grid } from "./Pictures";
 import type { EvalDiffResponse, LinkState, Zoom0Response, Zoom2Response } from "../types";
 
 export type ModelChange = (
@@ -37,7 +38,7 @@ const Release: React.FC<{
 export const LineEditor: React.FC<{
   modelId: string;
   layer: string;
-  edge: { out_idx: number; in_idx: number; weight: number };
+  edge: { out_idx: number; in_idx: number; weight: number; kernel?: number[][] };
   change: ModelChange;
 }> = ({ modelId, layer, edge, change }) => {
   const [text, setText] = useState(() => String(Number(edge.weight.toFixed(5))));
@@ -55,6 +56,18 @@ export const LineEditor: React.FC<{
       "Weight changed."
     );
   };
+  if (edge.kernel)
+    return (
+      <div className="arrow-section">
+        <strong className="mono">in {in_idx} → out {out_idx}</strong>
+        <Grid rows={edge.kernel} cell={28} />
+        <div className="mono dim">{edge.kernel.map((r) => r.map((v) => v.toFixed(2)).join("  ")).map((r, i) => <div key={i}>{r}</div>)}</div>
+        <div className="dim">
+          {edge.kernel.length > 1 ? "This filter's kernel." : "One weight for each gate."} Read-only: mute the whole
+          neuron instead.
+        </div>
+      </div>
+    );
   return (
     <div className="arrow-section">
       <strong className="mono">in {in_idx} → out {out_idx}</strong>
@@ -190,6 +203,12 @@ export const ArrowPanel: React.FC<{
         {from.out_features !== to.in_features && ` Other steps sit between, since ${source} outputs ${from.out_features}.`}
       </div>
 
+      {to.kind !== "linear" ? (
+        <div className="arrow-section dim">
+          {target} is a {to.type}. Arrow controls and added layers only work before Linear layers.
+        </div>
+      ) : (
+      <>
       <div className="arrow-section">
         <Release label="Strength" value={link.scale} min={0} max={3} step={0.05} show={(v) => `×${v.toFixed(2)}`}
           onApply={(scale) => set({ scale }, `Strength set to ×${scale.toFixed(2)}.`)} />
@@ -223,6 +242,9 @@ export const ArrowPanel: React.FC<{
           ))}
         </div>
       </div>
+
+      </>
+      )}
 
       <Wiring key={target} modelId={modelId} layer={target} version={zoom0} change={change} />
     </div>

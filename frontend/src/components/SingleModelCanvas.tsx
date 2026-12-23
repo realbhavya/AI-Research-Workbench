@@ -13,6 +13,7 @@ import ReactFlow, {
 } from "reactflow";
 import { api, type InferResponse, type Injection, type NeuronRef } from "../api";
 import { NeuronView } from "./NeuronView";
+import { LayerPictures, PixelGrid } from "./Pictures";
 import { useInteractiveGraph } from "./flowHooks";
 import { ArrowPanel, type ModelChange } from "./ArrowPanel";
 import { edgeTypes } from "./MultiModelCanvas";
@@ -294,6 +295,9 @@ const Playground: React.FC<{
     if (ran.current || inject.length || probe.length) run(text);
   }, [inject, probe]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const shape = zoom0.input_shape;
+  const isPicture = shape?.length === 3 && shape[0] === 1;
+
   return (
     <form
       className="playground"
@@ -322,6 +326,13 @@ const Playground: React.FC<{
             </option>
           ))}
         </select>
+      )}
+      {isPicture && (
+        <PixelGrid width={shape![2]} height={shape![1]} values={numbers(text)}
+          onChange={(v) => {
+            setText(v.join(", "));
+            run(v.join(", "));
+          }} />
       )}
       <input
         className="input mono playground-input"
@@ -517,6 +528,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
                     <div className="bar-track" style={{ flex: "none" }}>
                       <div className="bar-fill ok" style={{ width: `${fired(n.id) * 100}%` }} />
                     </div>
+                    <LayerPictures maps={act.maps} timeline={act.timeline} />
                   </div>
                 )}
               </div>
@@ -554,7 +566,7 @@ export const SingleModelCanvas: React.FC<Props> = ({
         data: {
           badge: isExtra ? undefined : linkBadge(e.link),
           onInsert:
-            isExtra || !modelId
+            isExtra || !modelId || zoom0.nodes.find((n) => n.id === e.target)?.kind !== "linear"
               ? undefined
               : () => change(() => api.insertLayer(modelId, { before: e.target, run_eval: true }), `Added a layer before ${e.target}.`),
           skip: isExtra ? { id: e.id, mode: e.kind.replace("extra_", "") as SkipMode, alpha: e.alpha ?? 0 } : undefined,

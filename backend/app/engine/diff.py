@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.engine import kinds
 from app.engine.runtime import (
     ModelSession,
     get_canonical_weight,
@@ -28,7 +29,7 @@ def _capture_activations(
     def _make(name: str):
         def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
             t = out[0] if isinstance(out, tuple) else out
-            captured[name] = t.detach().cpu().float()
+            captured[name] = kinds.per_neuron(_mod, t.detach().cpu().float())
 
         return _hook
 
@@ -84,6 +85,8 @@ def _weight_diagnostics(session: ModelSession) -> Dict[str, Any]:
             max_abs = float(diff_w.abs().max().item())
             is_sliced = ew.shape != bw.shape
 
+        if has_base and not kinds.is_plain(edit_mod):
+            l2, max_abs = kinds.weight_change(edit_mod, base_mod)
         total_l2_sq += l2 * l2
         layer_deltas.append(
             {

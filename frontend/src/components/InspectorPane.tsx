@@ -70,8 +70,9 @@ export const InspectorPane: React.FC<Props> = ({
   useEffect(() => {
     if (layers.length >= 2) {
       // another model has other layer names
-      if (!layers.some((l) => l.id === skipSrc)) setSkipSrc(layers[0].id);
-      if (!layers.some((l) => l.id === skipDst)) setSkipDst(layers[1].id);
+      const plain = layers.filter((l) => l.kind === "linear");
+      if (!plain.some((l) => l.id === skipSrc)) setSkipSrc(plain[0]?.id ?? "");
+      if (!plain.some((l) => l.id === skipDst)) setSkipDst(plain[1]?.id ?? "");
     }
   }, [layers, skipSrc, skipDst]);
 
@@ -93,7 +94,7 @@ export const InspectorPane: React.FC<Props> = ({
         ) : (
           <>
             {/* Per-Layer Mixed Precision & Code Sync */}
-            {activeLayerObj && (
+            {activeLayerObj && activeLayerObj.kind === "linear" && (
               <div className="card">
                 <div className="card-title">
                   <span>Layer Precision &amp; Code</span>
@@ -128,7 +129,9 @@ export const InspectorPane: React.FC<Props> = ({
                 <span>Direct Parameter &amp; Edge</span>
                 {selectedCell && <span className="badge blue">{selectedCell.param}</span>}
               </div>
-              {!selectedCell ? (
+              {selectedCell && layers.find((l) => l.id === selectedCell.layer)?.kind !== "linear" ? (
+                <div className="dim">CNN and LSTM/GRU weights are read-only. Mute the whole neuron below instead.</div>
+              ) : !selectedCell ? (
                 <div className="dim">Switch to Zoom 2 and click any weight or bias cell.</div>
               ) : (
                 <>
@@ -210,7 +213,7 @@ export const InspectorPane: React.FC<Props> = ({
                 <option value="soft_mute">soft_mute (reversible mask)</option>
                 <option value="hard_zero">hard_zero (zero weights+bias)</option>
                 <option value="active">active (restore from base)</option>
-                <option value="physical_slice">physical_slice (shrink tensor)</option>
+                {activeLayerObj?.kind === "linear" && <option value="physical_slice">physical_slice (shrink tensor)</option>}
               </select>
               <div>
                 <label className="field-label">Neuron selector (e.g. 0, 2, 4-5)</label>
@@ -313,6 +316,7 @@ export const InspectorPane: React.FC<Props> = ({
             </div>
 
             {/* Skip Connections */}
+            {layers.filter((l) => l.kind === "linear").length >= 2 && (
             <div className="card">
               <div className="card-title">
                 <span>Skip Connections</span>
@@ -320,11 +324,11 @@ export const InspectorPane: React.FC<Props> = ({
               </div>
               <div className="row">
                 <select className="select mono" value={skipSrc} onChange={(e) => setSkipSrc(e.target.value)}>
-                  {layers.map((l) => <option key={l.id} value={l.id}>{l.id}</option>)}
+                  {layers.filter((l) => l.kind === "linear").map((l) => <option key={l.id} value={l.id}>{l.id}</option>)}
                 </select>
                 <span className="dim">→</span>
                 <select className="select mono" value={skipDst} onChange={(e) => setSkipDst(e.target.value)}>
-                  {layers.map((l) => <option key={l.id} value={l.id}>{l.id}</option>)}
+                  {layers.filter((l) => l.kind === "linear").map((l) => <option key={l.id} value={l.id}>{l.id}</option>)}
                 </select>
               </div>
               <div className="row">
@@ -361,6 +365,7 @@ export const InspectorPane: React.FC<Props> = ({
                 </div>
               ))}
             </div>
+            )}
           </>
         )}
       </div>

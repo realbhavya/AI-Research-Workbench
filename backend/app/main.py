@@ -155,6 +155,24 @@ def catalog():
                 "hardware": "CPU (instant)",
             },
             {
+                "model_key": "cnn_shapes",
+                "source_type": "builtin",
+                "title": "CNN: 8x8 pictures -> line / cross / square",
+                "hardware": "CPU (a few seconds)",
+            },
+            {
+                "model_key": "lstm_recall",
+                "source_type": "builtin",
+                "title": "LSTM: remember the first of six 0/1 values",
+                "hardware": "CPU (instant)",
+            },
+            {
+                "model_key": "gru_recall",
+                "source_type": "builtin",
+                "title": "GRU: remember the first of six 0/1 values",
+                "hardware": "CPU (instant)",
+            },
+            {
                 "model_key": "gpt2",
                 "source_type": "builtin",
                 "title": "GPT-2 Small (~124M)",

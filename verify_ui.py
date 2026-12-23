@@ -3,12 +3,16 @@
     .claude/webapp-venv/Scripts/python.exe verify_ui.py
 """
 import json
+import os
+import pathlib
 import re
 import sys
+import tempfile
 import urllib.request
 
 from playwright.sync_api import sync_playwright
 
+SHOTS = pathlib.Path(os.environ.get("WB_SHOTS") or tempfile.gettempdir())
 failed = []
 errors = []
 
@@ -127,7 +131,35 @@ with sync_playwright() as p:
     msg = toast()
     check("wrong-size graph input is explained", "input sizes" in msg, msg)
 
+    api("/models/load", {"model_key": "cnn_shapes", "model_id": "shapes", "device": "cpu"})
+    api("/models/load", {"model_key": "lstm_recall", "model_id": "recall", "device": "cpu"})
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    tab("Model")
+    side("shapes")
+    pixels = page.locator(".pixel-grid button")
+    check("a picture model has an 8x8 pixel grid", pixels.count() == 64, pixels.count())
+    pixels.nth(10).click()
+    page.wait_for_timeout(1500)
+    check("drawing runs the model and shows feature maps", page.locator(".react-flow .grid-pic").count() >= 12,
+          page.locator(".react-flow .grid-pic").count())
+    check("no precision buttons on a conv layer", page.get_by_role("button", name="INT8", exact=True).count() == 0)
+    page.screenshot(path=str(SHOTS / "cnn.png"))
+    page.get_by_role("button", name="Neurons", exact=True).click()
+    page.wait_for_timeout(1200)
+    check("conv inputs are called channels", page.get_by_text("Input channels").count() > 0)
+    page.screenshot(path=str(SHOTS / "cnn_neurons.png"))
+    page.get_by_role("button", name="Layers", exact=True).click()
+
+    side("recall")
+    page.locator(".playground-input").fill("1, 0, 0, 1, 0, 0")
+    page.locator(".playground-input").press("Enter")
+    page.wait_for_timeout(1500)
+    check("a recurrent model shows units over time", page.locator(".react-flow .grid-pic").count() >= 1)
+    page.screenshot(path=str(SHOTS / "lstm.png"))
+
     page.set_viewport_size({"width": 600, "height": 800})
+    page.evaluate("document.activeElement.blur()")
     page.locator("body").press("2")
     page.wait_for_timeout(700)
     right = page.get_by_role("button", name=re.compile("Compare & Report")).bounding_box()

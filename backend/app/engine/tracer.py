@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.engine import kinds
 from app.engine.diff import run_eval_diff
 from app.engine.runtime import (
     ModelSession,
@@ -88,20 +89,29 @@ def _tokenize_single(session: ModelSession, text: str, dev: torch.device) -> Tup
     return ids, toks
 
 
+def _linear_only(session: ModelSession, what: str) -> None:
+    if not all(kinds.is_plain(get_module(session.active_model, n)) for n in session.layer_names):
+        raise ValueError(f"{what} only works on models made of Linear layers.")
+
+
 def _capture_activations(
     session: ModelSession,
     inp: torch.Tensor,
     layers: List[str],
     need_attentions: bool = False,
     need_hidden: bool = False,
+    raw: bool = False,
 ) -> Tuple[torch.Tensor, Any, Dict[str, torch.Tensor]]:
+    """Each layer's output. Unless `raw`, toy models get one value per sample and neuron."""
     captured: Dict[str, torch.Tensor] = {}
     handles = []
+    summarise = not raw and session.meta["task"] != "causal_lm"
 
     def _make_hook(lname: str):
         def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
             t = out[0] if isinstance(out, tuple) else out
-            captured[lname] = t.detach().cpu().float()
+            t = t.detach().cpu().float()
+            captured[lname] = kinds.per_neuron(_mod, t) if summarise else t
         return _hook
 
     for lname in layers:
@@ -229,7 +239,8 @@ def _compute_toy_saliency_flow(session: ModelSession, x_cpu: torch.Tensor, targe
     model.zero_grad(set_to_none=True)
     x = x_cpu.clone().detach().to(dev).requires_grad_(True)
     try:
-        logits = model(x)
+        with torch.backends.cudnn.flags(enabled=False):  # LSTM/GRU can't run backward in eval mode on cuDNN
+            logits = model(x)
         if task == "binary_classification":
             score = logits.sum()
         else:
@@ -240,7 +251,7 @@ def _compute_toy_saliency_flow(session: ModelSession, x_cpu: torch.Tensor, targe
                 score = logits.gather(1, preds.unsqueeze(1)).sum()
         score.backward()
         grad = x.grad.detach().cpu().float() if x.grad is not None else torch.zeros_like(x_cpu)
-        saliency = (grad * x_cpu.float()).abs()
+        saliency = (grad * x_cpu.float()).abs().flatten(1)
         row_max = saliency.max(dim=-1, keepdim=True).values.clamp(min=1e-8)
         sal_norm = (saliency / row_max).tolist()
     finally:
@@ -266,7 +277,7 @@ def _compute_toy_saliency_flow(session: ModelSession, x_cpu: torch.Tensor, targe
     return {
         "kind": "grad_x_input",
         "sample_labels": session.meta["sample_labels"][: len(sal_norm)],
-        "input_dim": int(x_cpu.shape[-1]),
+        "input_dim": int(x_cpu[0].numel()),
         "saliency_matrix": [[round(float(v), 4) for v in row] for row in sal_norm[:25]],
         "layer_flow": layer_edges,
     }
@@ -528,7 +539,7 @@ def run_activation_patch(
         x_idx = 0 if corrupted_sample_idx is None else max(0, min(n_samples - 1, int(corrupted_sample_idx)))
         c_in = eval_x[c_idx : c_idx + 1].to(dev)
         x_in = eval_x[x_idx : x_idx + 1].to(dev)
-        c_logits, _, c_acts = _capture_activations(session, c_in, session.layer_names)
+        c_logits, _, c_acts = _capture_activations(session, c_in, session.layer_names, raw=True)
         x_logits, _, _ = _capture_activations(session, x_in, [])
 
         if task == "binary_classification":
@@ -575,7 +586,8 @@ def run_activation_patch(
                 if n_idx is None:
                     patched = src
                 else:
-                    patched[..., n_idx] = src[..., n_idx]
+                    axis = kinds.neuron_axis(_m, t)
+                    patched.movedim(axis, -1)[..., n_idx] = src.movedim(axis, -1)[..., n_idx]
             return (patched,) + out[1:] if is_tup else patched
 
         h = mod.register_forward_hook(_hook)
@@ -779,6 +791,7 @@ def run_sae_decompose(
     steps: int = 120,
     top_k_features: int = 12,
 ) -> Dict[str, Any]:
+    _linear_only(session, "The sparse autoencoder")
     if layer not in session.layer_names:
         raise KeyError(f"Layer '{layer}' not found.")
     dev = get_model_device(session.active_model)
@@ -881,6 +894,7 @@ def discover_circuit(
     max_display_edges: int = 180,
 ) -> Dict[str, Any]:
     """Taylor edge attribution (|W * grad_W|) + temporary faithfulness test with guaranteed weight restore."""
+    _linear_only(session, "Circuit discovery")
     task = session.meta["task"]
     dev = get_model_device(session.active_model)
     model = session.active_model
@@ -1064,6 +1078,9 @@ def compare_models(
         if wa.shape == wb.shape:
             d = wb - wa
             l2 = float(d.norm().item())
+            ma, mb = get_module(sa.active_model, lname), get_module(sb.active_model, lname)
+            if not (kinds.is_plain(ma) and kinds.is_plain(mb)):
+                l2 = kinds.weight_change(ma, mb)[0]
             total_l2_sq += l2 * l2
             cos = float(F.cosine_similarity(wa.reshape(1, -1), wb.reshape(1, -1), dim=-1, eps=1e-8).item())
             layer_diffs.append(
@@ -1244,7 +1261,8 @@ def run_infer(
         dim = int(session.meta["input_dim"]) + session.added_io()[0]
         if values is None or len(values) != dim or not all(math.isfinite(v) for v in values):
             raise ValueError(f"Enter exactly {dim} numbers.")
-        inp = torch.tensor([values], dtype=torch.float32).to(dev)
+        inp = torch.tensor([values], dtype=torch.float32)
+        inp = inp.reshape(1, *session.meta.get("input_shape", [dim])).to(dev)
 
     def _width(layer: str, neuron: int) -> None:
         if layer not in session.layer_names:
@@ -1266,12 +1284,13 @@ def run_infer(
 
             def _inject(_m: Any, _inp: Any, out: Any, spec: Dict[str, Any] = item) -> Any:
                 t = (out[0] if isinstance(out, tuple) else out).clone()
+                view = t.movedim(kinds.neuron_axis(_m, t), -1)
                 n = spec["neuron"]
-                t[..., n] = spec["value"] if spec["mode"] == "set" else t[..., n] + spec["value"]
+                view[..., n] = spec["value"] if spec["mode"] == "set" else view[..., n] + spec["value"]
                 return (t,) + out[1:] if isinstance(out, tuple) else t
 
             handles.append(get_module(session.active_model, item["layer"]).register_forward_hook(_inject))
-        logits, _, captured = _capture_activations(session, inp, session.layer_names)
+        logits, _, captured = _capture_activations(session, inp, session.layer_names, raw=True)
     finally:
         for h in handles:
             h.remove()
@@ -1292,17 +1311,32 @@ def run_infer(
             for i in torch.argsort(probs, descending=True)[:5]
         ]
 
+    def _rounded(t: torch.Tensor) -> list:
+        return (t * 1e4).round().div(1e4).tolist()
+
     layers = {}
+    neurons: Dict[str, torch.Tensor] = {}  # one value per neuron, for this input
     for name, act in captured.items():
-        last = act.reshape(-1, act.shape[-1])[-1]  # last token, or the single sample
+        mod = get_module(session.active_model, name)
+        kind = kinds.layer_kind(mod)
+        if kind != "linear" and task != "causal_lm":
+            last = kinds.per_neuron(mod, act)[0]
+        else:
+            last = act.reshape(-1, act.shape[-1])[-1]  # last token, or the single sample
+        neurons[name] = last
         layers[name] = {
             "mean_abs": round(float(last.abs().mean().item()), 5),
             "values": [round(float(v), 4) for v in last[:1024].tolist()],
         }
+        # ponytail: a thumbnail only, so large layers are cut off rather than shrunk
+        if kind == "conv" and act.dim() == 4:
+            layers[name]["maps"] = _rounded(act[0, :16, :32, :32])
+        elif kind == "rnn":
+            seq = act[0] if mod.batch_first else act[:, 0]
+            layers[name]["timeline"] = _rounded(seq[:64, :32].T)
 
     def _value(layer: str, neuron: int) -> float:
-        act = captured[layer]
-        return round(float(act.reshape(-1, act.shape[-1])[-1][neuron]), 4)
+        return round(float(neurons[layer][neuron]), 4)
 
     new_out = session.added_io()[1]
     return {

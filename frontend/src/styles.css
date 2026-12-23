@@ -1719,3 +1719,10 @@ aside.pane {
 
 .toast { cursor: pointer; }
 .item-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* CNN, LSTM and GRU pictures */
+.grid-pic { display: block; background: var(--bg-input); }
+.pic-row { gap: 3px; margin-top: 4px; max-width: 190px; }
+.pixel-grid { display: grid; gap: 1px; width: 104px; padding: 2px; background: var(--border-strong); }
+.pixel-grid button { aspect-ratio: 1; border: none; padding: 0; background: var(--bg-input); cursor: pointer; }
+.pixel-grid button.on { background: var(--text); }

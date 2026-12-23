@@ -8,9 +8,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.engine import kinds
 from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through
 from app.engine.store import WorkspaceStore, validate_name
-from app.models.toy import build_toy_model
+from app.models.toy import TOY_KEYS, build_toy_model
 
 
 def is_conv1d(mod: nn.Module) -> bool:
@@ -18,7 +19,7 @@ def is_conv1d(mod: nn.Module) -> bool:
 
 
 def is_inspectable_layer(mod: nn.Module) -> bool:
-    return isinstance(mod, nn.Linear) or is_conv1d(mod)
+    return kinds.layer_kind(mod) is not None
 
 
 def get_model_device(model: nn.Module) -> torch.device:
@@ -34,6 +35,10 @@ def get_layer_dims(mod: nn.Module) -> Tuple[int, int]:
         return int(mod.in_features), int(mod.out_features)
     if is_conv1d(mod):
         return int(mod.weight.shape[0]), int(mod.weight.shape[1])
+    if kinds.layer_kind(mod) == "conv":
+        return int(mod.in_channels), int(mod.out_channels)
+    if kinds.layer_kind(mod) == "rnn":
+        return int(mod.input_size), int(mod.hidden_size)
     raise TypeError(f"Unsupported module type: {type(mod)}")
 
 
@@ -43,6 +48,8 @@ def get_canonical_weight(mod: nn.Module) -> torch.Tensor:
         return mod.weight.detach()
     if is_conv1d(mod):
         return mod.weight.detach().T
+    if kinds.layer_kind(mod) in ("conv", "rnn"):
+        return kinds.strength(mod)  # one number per connection; read-only
     raise TypeError(f"Unsupported module type: {type(mod)}")
 
 
@@ -58,6 +65,9 @@ def set_canonical_weight_value(
 
 
 def zero_output_neuron(mod: nn.Module, out_idx: int) -> None:
+    if not kinds.is_plain(mod):
+        kinds.zero_unit(mod, out_idx)
+        return
     if isinstance(mod, nn.Linear):
         mod.weight.data[out_idx, :] = 0.0
     elif is_conv1d(mod):
@@ -73,6 +83,9 @@ def restore_output_neuron_from(
     orig_out: int,
     orig_in_map: List[int],
 ) -> None:
+    if not kinds.is_plain(target_mod):
+        kinds.restore_unit(target_mod, base_mod, cur_out)  # these are never resized
+        return
     base_w = get_canonical_weight(base_mod)
     row = torch.tensor([float(base_w[orig_out, i]) if i >= 0 else 0.0 for i in orig_in_map])
     row = row.to(target_mod.weight.device, target_mod.weight.dtype)
@@ -337,12 +350,12 @@ class ModelSession:
 
     def _load_base_model(self) -> Tuple[nn.Module, Dict[str, Any]]:
         if self.source_type == "builtin":
-            if self.model_key in ("xor_mlp", "mod_add_mlp"):
+            if self.model_key in TOY_KEYS:
                 return build_toy_model(self.model_key)
             if self.model_key == "gpt2":
                 return self._load_hf_causal_lm("gpt2")
             raise ValueError(
-                f"Unknown built-in model_key '{self.model_key}'. Choose xor_mlp, mod_add_mlp, or gpt2."
+                f"Unknown built-in model_key '{self.model_key}'. Choose {', '.join(TOY_KEYS)} or gpt2."
             )
 
         if self.source_type == "huggingface":
@@ -351,7 +364,7 @@ class ModelSession:
         if self.source_type == "safetensors_overlay":
             if not self.checkpoint_path:
                 raise ValueError("checkpoint_path is required for source_type='safetensors_overlay'.")
-            if self.model_key in ("xor_mlp", "mod_add_mlp"):
+            if self.model_key in TOY_KEYS:
                 model, meta = build_toy_model(self.model_key)
             else:
                 model, meta = self._load_hf_causal_lm(self.model_key)
@@ -432,7 +445,15 @@ class ModelSession:
                 n_in_d, _ = get_layer_dims(get_module(model, nxt))
                 if out_d == n_in_d:
                     pairs[name] = nxt
-        return pairs
+        return {a: b for a, b in pairs.items() if self._plain(model, a) and self._plain(model, b)}
+
+    def _plain(self, model: nn.Module, name: str) -> bool:
+        return kinds.is_plain(get_module(model, name))
+
+    def _require_linear(self, layer: str, action: str) -> None:
+        if layer in self.layer_names and not self._plain(self.active_model, layer):
+            kind = get_module(self.active_model, layer).__class__.__name__
+            raise ValueError(f"{action} only works on Linear layers; '{layer}' is a {kind}.")
 
     def _infer_paired_layers(self) -> Dict[str, str]:
         """Infers valid downstream layers for paired physical_slice operations."""
@@ -457,7 +478,7 @@ class ModelSession:
                 n_in_d, _ = get_layer_dims(get_module(self.base_model, nxt))
                 if out_d == n_in_d:
                     pairs[name] = nxt
-        return pairs
+        return {a: b for a, b in pairs.items() if self._plain(self.base_model, a) and self._plain(self.base_model, b)}
 
     # -------------------- Hooks: Soft Masks + Skip Connections --------------------
 
@@ -509,6 +530,10 @@ class ModelSession:
                 def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
                     is_tuple = isinstance(out, tuple)
                     t = out[0] if is_tuple else out
+                    if _mask_cpu is not None and kinds.layer_kind(_mod) == "rnn":
+                        t = kinds.run_without_units(_mod, _inp, _mask_cpu)
+                    axis = kinds.neuron_axis(_mod, t)
+                    t = t.movedim(axis, -1)
 
                     # 1. Apply incoming skip connections into target layer output
                     for conn in _d_list:
@@ -541,6 +566,7 @@ class ModelSession:
                     # 3. Publish masked output for downstream skip connections
                     for conn in _s_list:
                         skip_buf[conn["id"]] = t
+                    t = t.movedim(-1, axis)
 
                     if is_tuple:
                         return (t,) + out[1:]
@@ -557,6 +583,7 @@ class ModelSession:
     ) -> Dict[str, Any]:
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
+        self._require_linear(layer, "Editing a single weight")
         mod = get_module(self.active_model, layer)
         in_d, out_d = get_layer_dims(mod)
 
@@ -610,6 +637,7 @@ class ModelSession:
     ) -> Dict[str, Any]:
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
+        self._require_linear(layer, "Changing one connection")
         mod = get_module(self.active_model, layer)
         in_d, out_d = get_layer_dims(mod)
         if not (0 <= out_idx < out_d and 0 <= in_idx < in_d):
@@ -676,6 +704,8 @@ class ModelSession:
         dst_pos = self.layer_names.index(target_layer)
         if src_pos >= dst_pos:
             raise ValueError("source_layer must appear strictly before target_layer.")
+        for end in (source_layer, target_layer):
+            self._require_linear(end, "Skip wires")
 
         _, src_out = get_layer_dims(get_module(self.active_model, source_layer))
         _, dst_out = get_layer_dims(get_module(self.active_model, target_layer))
@@ -760,6 +790,8 @@ class ModelSession:
             layer, nxt = None, self.layer_names[0]
         elif where not in self.layer_names:
             raise KeyError(f"Layer '{where}' not found.")
+        elif not self._plain(self.active_model, where):
+            self._require_linear(where, "Adding neurons")
         elif where == self.layer_names[-1]:
             layer, nxt = where, None
         else:
@@ -767,7 +799,8 @@ class ModelSession:
             if get_layer_dims(get_module(self.active_model, layer))[1] != get_layer_dims(get_module(self.active_model, nxt))[0]:
                 raise ValueError(f"'{layer}' does not feed '{nxt}' directly, so it can't be widened.")
         touched = [n for n in (layer, nxt) if n]
-        for name in touched:
+        for name in touched:  # check everything first, so nothing is left half-resized
+            self._require_linear(name, "Adding neurons")
             if any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
                 raise ValueError(f"Remove the skip wires on '{name}' first.")
             if name in self.precision_map:
@@ -804,6 +837,7 @@ class ModelSession:
         """Controls the arrow into `layer`. Arguments left as None keep their value."""
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
+        self._require_linear(layer, "Arrow strength, prune, cut and bypass")
         link = dict(self.links.get(layer, DEFAULT_LINK))
         if scale is not None:
             if not -5.0 <= float(scale) <= 5.0:
@@ -830,6 +864,7 @@ class ModelSession:
         """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""
         if before not in self.layer_names:
             raise KeyError(f"Layer '{before}' not found.")
+        self._require_linear(before, "Adding a layer on this arrow")
         taken = {n for n, _ in self.active_model.named_modules()}
         if name is None:
             name = next(f"new{i}" for i in range(1, 1000) if f"new{i}" not in taken)
@@ -890,6 +925,8 @@ class ModelSession:
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
         mod = get_module(self.active_model, layer)
+        if mode == "physical_slice":
+            self._require_linear(layer, "Physical slicing")
         if layer in self._fp32_weight_backups:
             self._fp32_weight_backups.pop(layer, None)
             self.precision_map.pop(layer, None)
@@ -1056,8 +1093,10 @@ class ModelSession:
             h1.remove()
             h2.remove()
 
-        x = inp_act[0].reshape(-1, inp_act[0].shape[-1])
-        y = out_act[0].reshape(-1, out_act[0].shape[-1])
+        x = inp_act[0].movedim(kinds.neuron_axis(mod, inp_act[0]), -1)
+        y = out_act[0].movedim(kinds.neuron_axis(mod, out_act[0]), -1)
+        x = x.reshape(-1, x.shape[-1])
+        y = y.reshape(-1, y.shape[-1])
         w = get_canonical_weight(mod).detach().cpu().float()
         mask = self.soft_masks.get(layer)
 
@@ -1214,6 +1253,10 @@ class ModelSession:
         prec = precision.upper()
         if prec not in PRECISION_BITS:
             raise ValueError("precision must be FP32, BF16, INT8, or INT4.")
+        if not self._plain(self.active_model, layer):
+            if prec != "FP32":
+                self._require_linear(layer, "Lower precision")
+            return {"layer": layer, "precision": "FP32"}  # already is; nothing to restore
 
         mod = get_module(self.active_model, layer)
         if layer not in self._fp32_weight_backups:
@@ -1414,10 +1457,10 @@ class ModelSession:
                 w = get_canonical_weight(mod).cpu().float()
                 b = (
                     mod.bias.detach().cpu().float()
-                    if getattr(mod, "bias", None) is not None
+                    if isinstance(getattr(mod, "bias", None), torch.Tensor)  # LSTM/GRU: just a flag
                     else None
                 )
-                param_count = w.numel() + (b.numel() if b is not None else 0)
+                param_count = sum(p.numel() for p in mod.parameters())
                 sparsity = float((w.abs() <= 1e-8).float().mean().item())
                 mask = self.soft_masks.get(name)
                 hard_mask = w.abs().sum(dim=1) <= 1e-8
@@ -1432,6 +1475,7 @@ class ModelSession:
                     {
                         "id": name,
                         "type": mod.__class__.__name__,
+                        "kind": kinds.layer_kind(mod),
                         "in_features": in_d,
                         "out_features": out_d,
                         "base_out_features": base_out_d,
@@ -1473,6 +1517,7 @@ class ModelSession:
                 "extra_connections": self.extra_connections,
                 "steering_vectors": self.list_steering_vectors(),
                 "task": self.meta.get("task"),
+                "input_shape": self.meta.get("input_shape"),
                 "new_inputs": self.added_io()[0],
                 "new_outputs": self.added_io()[1],
                 "undo_depth": len(self.undo_stack),
@@ -1481,7 +1526,7 @@ class ModelSession:
                     {"label": str(label), "values": values + [0.0] * self.added_io()[0]}
                     for label, values in zip(
                         self.meta.get("sample_labels", [])[:32],
-                        self.meta["eval_inputs"][:32].tolist() if "eval_inputs" in self.meta else [],
+                        self.meta["eval_inputs"][:32].flatten(1).tolist() if "eval_inputs" in self.meta else [],
                     )
                 ],
                 "nodes": nodes,
@@ -1495,7 +1540,7 @@ class ModelSession:
         w = get_canonical_weight(mod).detach().cpu().float()
         b = (
             mod.bias.detach().cpu().float()
-            if getattr(mod, "bias", None) is not None
+            if isinstance(getattr(mod, "bias", None), torch.Tensor)  # LSTM/GRU: just a flag
             else None
         )
         out_d, in_d = w.shape
@@ -1572,6 +1617,7 @@ class ModelSession:
                             "is_zero": abs(val) <= 1e-8,
                             "is_neuron_muted": is_soft,
                             "is_edge_soft_muted": f"{o}:{i}" in edge_mutes,
+                            **({} if kinds.is_plain(mod) else {"kernel": kinds.kernel(mod, o, i)}),
                         }
                     )
             return {

@@ -55,7 +55,7 @@ export interface Injection extends NeuronRef {
 }
 export interface InferResponse {
   outputs: { label: string; prob: number }[];
-  layers: Record<string, { mean_abs: number; values: number[] }>;
+  layers: Record<string, { mean_abs: number; values: number[]; maps?: number[][][]; timeline?: number[][] }>;
   input: number[] | null;
   extra_outputs: number[];
   probes: (NeuronRef & { value: number })[];

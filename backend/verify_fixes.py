@@ -310,8 +310,8 @@ assert post("/models/n/infer", values=[1, 0, 1])["layers"]["fc1"]["values"][0] !
 same_answers()
 post("/models/n/surgery/edge", layer="fc1", out_idx=0, in_idx=2, mode="restore")
 assert m.active_model.fc1.weight[0, 2] == 0
-post("/models/n/surgery/dormancy", layer="fc1", neuron_indices=[6], mode="soft_mute")
-post("/models/n/surgery/dormancy", layer="fc1", neuron_indices=[6], mode="active")
+post("/models/n/surgery/dormancy", layer="fc1", indices=[6], mode="soft_mute")
+post("/models/n/surgery/dormancy", layer="fc1", indices=[6], mode="active")
 same_answers()
 run_eval_diff(m)
 export_path = Path(post("/models/n/export", export_name="n_pkg")["path"])
@@ -336,7 +336,7 @@ assert m.added_io() == (0, 0)
 
 # together with an inserted layer and a physically sliced one
 post("/models/n/surgery/layer/insert", before="fc2")
-post("/models/n/surgery/dormancy", layer="fc2", neuron_indices=[0], mode="physical_slice")
+post("/models/n/surgery/dormancy", layer="fc2", indices=[0], mode="physical_slice")
 with torch.no_grad():
     before = m.active_model(X).clone()
 for where in ("input", "fc1", m.layer_names[1], "fc2", "fc3"):
@@ -353,5 +353,95 @@ post("/models/n/surgery/neurons/add", 400, where="nope")
 post("/models/n/surgery/neurons/add", 400, where="fc1", count=99)
 post("/models/t/surgery/neurons/add", 400, where="input")
 
+# -------- CNN, LSTM and GRU --------
+def export_output(mid):
+    """Runs the exported infer.py on the model's own samples."""
+    path = Path(post(f"/models/{mid}/export", export_name=mid + "_pkg")["path"])
+    code = (path / "infer.py").read_text(encoding="utf-8").replace(
+        'sample = torch.zeros(tuple(cfg["input_shape"]), dtype=dt)', 'sample = torch.load("x.pt")'
+    ) + "\ntorch.save(out, 'out.pt')\n"
+    (path / "check.py").write_text(code, encoding="utf-8")
+    torch.save(registry.sessions[mid].meta["eval_inputs"], path / "x.pt")
+    subprocess.run([sys.executable, "check.py"], cwd=path, check=True, capture_output=True)
+    return torch.load(path / "out.pt")
+
+
+for key, layer, unit in (("cnn_shapes", "conv2", 5), ("lstm_recall", "lstm", 3), ("gru_recall", "gru", 3)):
+    m = load(key, key)
+    x, y = m.meta["eval_inputs"], m.meta["eval_targets"]
+    with torch.no_grad():
+        clean = m.active_model(x).clone()
+    assert (clean.argmax(1) == y).all(), (key, "demo should solve its task")
+    state = {k: v.clone() for k, v in m.active_model.state_dict().items()}
+    values = x[0].flatten().tolist()
+    plain = post(f"/models/{key}/infer", values=values)
+
+    def unit_output():
+        seen = []
+        h = m.active_model.get_submodule(layer).register_forward_hook(
+            lambda _m, _i, o: seen.append((o[0] if isinstance(o, tuple) else o).detach()))
+        with torch.no_grad():
+            out = m.active_model(x)
+        h.remove()
+        t = seen[-1]
+        return out, (t[:, unit] if key == "cnn_shapes" else t[..., unit])
+
+    post(f"/models/{key}/surgery/dormancy", layer=layer, indices=[unit], mode="soft_mute")
+    out, silent = unit_output()
+    assert silent.abs().max() == 0, (key, "muted neuron must output zero")
+    assert torch.allclose(export_output(key), out, atol=1e-5), (key, "export must include the mute")
+    assert post(f"/models/{key}/infer", values=values)["layers"][layer]["values"][unit] == 0
+    post(f"/models/{key}/surgery/dormancy", layer=layer, indices=[unit], mode="active")
+    with torch.no_grad():
+        assert torch.equal(m.active_model(x), clean)
+
+    post(f"/models/{key}/surgery/dormancy", layer=layer, indices=[unit], mode="hard_zero")
+    assert unit_output()[1].abs().max() == 0
+    assert m.active_model.state_dict().keys() == state.keys()
+    post(f"/models/{key}/branches/commit", name="zeroed")
+    with torch.no_grad():
+        zeroed = m.active_model(x).clone()
+    assert post(f"/models/{key}/eval")["weight_diagnostics"]["total_l2_delta"] > 0
+    post(f"/models/{key}/surgery/dormancy", layer=layer, indices=[unit], mode="active")
+    assert all(torch.equal(v, state[k]) for k, v in m.active_model.state_dict().items()), (key, "restore must be exact")
+    post(f"/models/{key}/branches/checkout", name="zeroed")
+    with torch.no_grad():
+        assert torch.allclose(m.active_model(x), zeroed, atol=1e-5)
+    post(f"/models/{key}/branches/checkout", name="main")
+    post(f"/models/{key}/surgery/dormancy", layer=layer, indices=[unit], mode="soft_mute")
+    post(f"/models/{key}/undo")
+    with torch.no_grad():
+        assert torch.equal(m.active_model(x), clean)
+
+    probed = post(f"/models/{key}/infer", values=values, probe=[{"layer": layer, "neuron": unit}],
+                  inject=[{"layer": layer, "neuron": unit, "value": 7, "mode": "set"}])
+    assert probed["probes"][0]["value"] == 7
+    assert post(f"/models/{key}/infer", values=values) == plain
+
+    # only Linear layers can be rewired or resized; each refusal explains itself
+    for url, body in (
+        ("surgery/dormancy", {"layer": layer, "neuron_indices": [0], "mode": "physical_slice"}),
+        ("surgery/edge", {"layer": layer, "out_idx": 0, "in_idx": 0, "mode": "soft_mute"}),
+        ("surgery/edit", {"layer": layer, "param": "weight", "index": [0, 0], "value": 1}),
+        ("surgery/link", {"layer": layer, "scale": 2}),
+        ("surgery/layer/insert", {"before": layer}),
+        ("surgery/neurons/add", {"where": layer}),
+        ("precision", {"layer": layer, "precision": "INT8"}),
+        ("trace/sae", {"layer": layer}),
+        ("trace/circuit", {}),
+    ):
+        said = c.post(f"/models/{key}/{url}", json=body)
+        assert said.status_code == 400 and "Linear" in said.text, (key, url, said.status_code, said.text)
+    assert m.active_model.state_dict().keys() == state.keys()
+    with torch.no_grad():
+        assert torch.equal(m.active_model(x), clean), (key, "a refused action must change nothing")
+    post(f"/models/{key}/surgery/neurons/add", where="head")  # the Linear output can still grow
+    with torch.no_grad():
+        assert torch.allclose(m.active_model(x), clean)
+
+# a sign flip is a real change even though the strength view looks the same
+m = load("flip", "cnn_shapes")
+m.active_model.conv1.weight.data.neg_()
+assert post("/models/flip/eval")["weight_diagnostics"]["total_l2_delta"] > 0
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

@@ -276,6 +276,9 @@ class MultiModelExecutor:
                 x = inp.to(dev, dtype=torch.float32)
                 if x.dim() == 1:
                     x = x.unsqueeze(0)
+                shape = session.meta.get("input_shape")
+                if shape and x.shape[1:] != torch.Size(shape):
+                    x = x.reshape(-1, *shape)
                 logits = model(x)
                 if task == "binary_classification":
                     return torch.sigmoid(logits).cpu()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 import torch
+from app.engine.kinds import layer_kind
 
 MergeMethod = Literal["linear", "soup", "slerp", "task_arithmetic", "ties", "dare"]
 
@@ -104,6 +105,9 @@ def merge_models(
 ) -> Tuple[torch.nn.Module, Dict[str, Any]]:
     if len(models) < 2:
         raise ValueError("merge_models requires at least 2 models.")
+
+    if any(layer_kind(m) in ("conv", "rnn") for model in models for m in model.modules()):
+        raise ValueError("Merging only works on models made of Linear layers, not CNN, LSTM or GRU.")
 
     compat = check_merge_compatibility({f"m{i}": m for i, m in enumerate(models)})
     if not compat["compatible"]:

@@ -84,6 +84,8 @@ export interface Zoom0Node {
   steering_alpha?: number | null;
   precision?: PrecisionMode;
   inserted: boolean;
+  /** Only "linear" layers can be rewired or resized. */
+  kind: "linear" | "conv" | "rnn";
   /** Positions of neurons that were added, not trained. */
   new_neurons: number[];
 }
@@ -116,6 +118,8 @@ export interface Zoom0Response {
   extra_connections: ExtraConnection[];
   steering_vectors?: SteeringVectorInfo[];
   task: string;
+  /** Set for picture and sequence models, e.g. [1, 8, 8]. */
+  input_shape: number[] | null;
   new_inputs: number;
   new_outputs: number;
   undo_depth: number;
@@ -171,6 +175,8 @@ export interface Zoom2Edge {
   is_zero: boolean;
   is_neuron_muted: boolean;
   is_edge_soft_muted: boolean;
+  /** The numbers behind one CNN/LSTM/GRU connection. */
+  kernel?: number[][];
 }
 
 export interface Zoom2Response {

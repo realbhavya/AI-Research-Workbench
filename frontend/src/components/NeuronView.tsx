@@ -15,6 +15,8 @@ interface Column {
   size: number;
   /** Layer whose output neurons these are (none for a layer's incoming values). */
   layer?: string;
+  /** Whether a "+" button can add a neuron here (Linear layers only). */
+  grows?: boolean;
   /** Layer whose weights connect the previous column to this one. */
   weights?: string;
 }
@@ -26,13 +28,15 @@ const short = (name: string) => name.replace(/^.*\.(?:h|layers)\.(\d+)\./, "$1."
 function columnsOf(z: Zoom0Response): Column[] {
   const isText = z.task === "causal_lm";
   const cols: Column[] = [];
+  const pictures = z.input_shape != null;
   z.nodes.forEach((n, i) => {
     if (i === 0 || z.nodes[i - 1].out_features !== n.in_features) {
       cols.push({
         key: `in:${n.id}`,
-        title: i === 0 && !isText ? "Inputs" : `into ${short(n.id)}`,
+        title: i === 0 && !isText ? (pictures ? (n.kind === "conv" ? "Input channels" : "Inputs per step") : "Inputs") : `into ${short(n.id)}`,
         kind: i === 0 && !isText ? "input" : "hidden",
         size: n.in_features,
+        grows: i === 0 && !isText && n.kind === "linear",
       });
     }
     const last = i === z.nodes.length - 1;
@@ -42,6 +46,7 @@ function columnsOf(z: Zoom0Response): Column[] {
       kind: last ? "output" : "hidden",
       size: n.out_features,
       layer: n.id,
+      grows: !isText && n.kind === "linear" && (last || z.nodes[i + 1].kind === "linear") && (last || z.nodes[i + 1].in_features === n.out_features),
       weights: n.id,
     });
   });
@@ -95,7 +100,9 @@ export const NeuronView: React.FC<{
   const width = x(cols.length - 1) + 110;
 
   const valueAt = (c: Column, index: number): number | undefined =>
-    c.layer ? infer?.layers[c.layer]?.values[index] : c.kind === "input" ? infer?.input?.[index] : undefined;
+    c.layer
+      ? infer?.layers[c.layer]?.values[index]
+      : c.kind === "input" && !zoom0.input_shape ? infer?.input?.[index] : undefined;
   const same = (a: NeuronRef, b: NeuronRef) => a.layer === b.layer && a.neuron === b.neuron;
   const isNew = (c: Column, index: number) =>
     c.layer
@@ -211,7 +218,7 @@ export const NeuronView: React.FC<{
                       onClick={() => setPages({ ...pages, [c.key]: start(c) + PER })}>↓</button>
                   </span>
                 )}
-                {!isText && (c.layer || c.kind === "input") && (
+                {c.grows && (
                   <button className="btn btn-sm" onClick={() => add(c)}
                     title="Starts with zero weights, so current answers don't change">
                     + {c.kind === "input" ? "input" : c.kind === "output" ? "output" : "neuron"}
