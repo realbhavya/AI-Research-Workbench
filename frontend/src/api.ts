@@ -239,6 +239,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /** Add a part, change its strength, remove it, or widen an MLP. */
+  editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen", payload: object) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/${action}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   scanBlocks: (modelId: string, prompt: string, answer: string) =>
     req<BlocksScan>(`/models/${encodeURIComponent(modelId)}/blocks/scan`, {
       method: "POST",
@@ -594,6 +601,9 @@ export interface BlockInfo {
   heads: number;
   scales: number[];
   skipped: boolean;
+  additions: { id: string; type: string; strength: number }[];
+  /** Neurons inside the block's MLP; 0 if it can't be widened. */
+  mlp_size: number;
 }
 
 export interface BlocksScan {

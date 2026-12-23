@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { api, BlockInfo, BlocksCompare, BlocksScan } from "../api";
-import type { ModelChange } from "./ArrowPanel";
+import { ModelChange, Release } from "./ArrowPanel";
+
+const PARTS: Record<string, string> = {
+  block: "copy of this block",
+  head: "attention head",
+  adapter: "adapter",
+  lstm: "LSTM branch",
+  gru: "GRU branch",
+};
 
 const percent = (p: number) => `${(p * 100).toFixed(p < 0.01 ? 2 : 1)}%`;
 
@@ -103,7 +111,8 @@ export const BlocksView: React.FC<{
       </label>
 
       {blocks.map((b) => (
-        <div key={b.index} className={`block-row ${b.skipped ? "skipped" : ""}`}>
+        <React.Fragment key={b.index}>
+        <div className={`block-row ${b.skipped ? "skipped" : ""}`}>
           <span className="mono block-name" title={b.name}>block {b.index}</span>
           <button className={`btn btn-sm ${b.skipped ? "btn-warn" : ""}`} aria-pressed={b.skipped}
             style={{ boxShadow: scan ? `inset 0 -4px 0 ${heat(scan.blocks[b.index])}` : undefined }}
@@ -127,7 +136,35 @@ export const BlocksView: React.FC<{
               </button>
             ))}
           </div>
+          <select className="select block-add" value="" aria-label={`Add to block ${b.index}`}
+            onChange={(e) => {
+              const type = e.target.value;
+              if (type === "widen")
+                change(() => api.editParts(modelId, "widen", { block: b.index, count: 16 }),
+                  `Block ${b.index}: MLP widened by 16 neurons.`);
+              else
+                change(() => api.editParts(modelId, "add", { block: b.index, type }),
+                  `Added ${PARTS[type]} to block ${b.index}. ${type === "lstm" || type === "gru"
+                    ? "Its strength starts at 0." : "Answers are unchanged until it is trained."}`);
+            }}>
+            <option value="" disabled>+ add…</option>
+            {Object.entries(PARTS).map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+            {b.mlp_size > 0 && <option value="widen">16 more MLP neurons (now {b.mlp_size})</option>}
+          </select>
         </div>
+        {b.additions.map((a) => (
+          <div key={a.id} className="block-part">
+            <span className="badge green">{PARTS[a.type]}</span>
+            <Release label="Strength" value={a.strength} min={-2} max={2} step={0.1} show={(v) => v.toFixed(1)}
+              onApply={(strength) => change(() => api.editParts(modelId, "strength", { id: a.id, strength }),
+                `${PARTS[a.type]}: strength ${strength}.`)} />
+            <button className="btn btn-sm"
+              onClick={() => change(() => api.editParts(modelId, "remove", { id: a.id }), `Removed the ${PARTS[a.type]}.`)}>
+              Remove
+            </button>
+          </div>
+        ))}
+        </React.Fragment>
       ))}
     </div>
   );

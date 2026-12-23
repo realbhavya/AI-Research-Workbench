@@ -1,9 +1,13 @@
-"""Attention heads and whole blocks of a Transformer language model.
+"""Attention heads, whole blocks and added parts of a Transformer language model.
 
-Edits are run-time hooks, like the arrow controls in links.py: stored weights are never touched.
+Everything is a run-time hook, like the arrow controls in links.py: the model's own weights and
+layer names never change.
 `edits` is {block number (str): {"skip": bool, "heads": {head number (str): scale}}}.
+`additions` is [{"id", "type", "block", "strength", "seed"}]; each part lives beside the model.
+Only torch is imported here: exported packages ship a copy of this file.
 """
-from typing import Any, Dict, List, NamedTuple
+import copy
+from typing import Any, Dict, List, NamedTuple, Tuple
 
 import torch
 import torch.nn as nn
@@ -20,6 +24,7 @@ class Block(NamedTuple):
     proj_name: str
     proj: nn.Module
     heads: int
+    attention: nn.Module
 
 
 def find_blocks(model: nn.Module) -> List[Block]:
@@ -37,7 +42,7 @@ def find_blocks(model: nn.Module) -> List[Block]:
                 proj_name = next((p for p in OUTPUT_PROJECTION if isinstance(getattr(attn, p, None), nn.Module)), None)
                 if proj_name:
                     found.append(Block(f"{name}.{i}", block, f"{name}.{i}.{attn_name}.{proj_name}",
-                                       getattr(attn, proj_name), int(heads)))
+                                       getattr(attn, proj_name), int(heads), attn))
                     break
         if len(found) == len(stack):
             best = found
@@ -68,8 +73,10 @@ def skip_block(_mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
     return (hidden,) + out[1:] if isinstance(out, tuple) else hidden
 
 
-def install(model: nn.Module, edits: Dict[str, Any]) -> List[Any]:
-    if not edits:
+def install(
+    model: nn.Module, edits: Dict[str, Any], additions: List[Dict[str, Any]] = (), parts: Dict[str, nn.Module] = None
+) -> List[Any]:
+    if not edits and not additions:
         return []
     blocks = find_blocks(model)
     handles = []
@@ -79,24 +86,158 @@ def install(model: nn.Module, edits: Dict[str, Any]) -> List[Any]:
             handles.append(block.proj.register_forward_pre_hook(scale_heads(head_width(block), edit["heads"])))
         if edit.get("skip"):
             handles.append(block.module.register_forward_hook(skip_block, with_kwargs=True))
+    # Registered after skips, so a part added to a skipped block still runs.
+    for spec in additions:
+        block = blocks[spec["block"]]
+        part, strength = parts[spec["id"]], spec["strength"]
+        if spec["type"] == "head":
+            handles.append(block.attention.register_forward_hook(_beside_attention(part, strength), with_kwargs=True))
+        else:
+            run = _copied_block if spec["type"] == "block" else _side_branch
+            handles.append(block.module.register_forward_hook(run(part, strength), with_kwargs=True))
     return handles
 
 
-def export_spec(model: nn.Module, edits: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """What a standalone script needs to redo the edits without this module."""
-    if not edits:
-        return []
-    blocks = find_blocks(model)
-    return [
-        {"block": blocks[int(k)].name, "proj": blocks[int(k)].proj_name, "width": head_width(blocks[int(k)]),
-         "heads": e.get("heads", {}), "skip": bool(e.get("skip"))}
-        for k, e in edits.items()
-    ]
+# ---------------------------------------------------------------- added parts
+
+def _first(out: Any) -> torch.Tensor:
+    return out[0] if isinstance(out, tuple) else out
+
+
+def _with_first(out: Any, hidden: torch.Tensor) -> Any:
+    return (hidden,) + out[1:] if isinstance(out, tuple) else hidden
+
+
+def _copied_block(part: nn.Module, strength: float):
+    def _hook(_mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
+        hidden = _first(out)
+        # The copy must not see the text cache: the original block has already written to it.
+        # It arrives by position or by name depending on the model, so look for the object.
+        def clean(v: Any) -> Any:
+            return None if hasattr(v, "get_seq_length") else v
+
+        rest = tuple(clean(a) for a in args[1:])
+        kwargs = {k: clean(v) for k, v in kwargs.items()}
+        if "use_cache" in kwargs:
+            kwargs["use_cache"] = False
+        if not args:
+            kwargs.pop("hidden_states", None)
+        after = _first(part(hidden, *rest, **kwargs))
+        return _with_first(out, hidden + strength * (after - hidden))
+
+    return _hook
+
+
+def _side_branch(part: nn.Module, strength: float):
+    def _hook(_mod: nn.Module, _args: Any, _kwargs: Any, out: Any) -> Any:
+        hidden = _first(out)
+        return _with_first(out, hidden + strength * part(hidden))
+
+    return _hook
+
+
+def _beside_attention(part: nn.Module, strength: float):
+    def _hook(_mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
+        x = args[0] if args else kwargs["hidden_states"]
+        return _with_first(out, _first(out) + strength * part(x))
+
+    return _hook
+
+
+class ExtraHead(nn.Module):
+    """One more attention head reading what the block's attention reads. Its output starts at zero."""
+
+    def __init__(self, width: int, size: int) -> None:
+        super().__init__()
+        self.qkv = nn.Linear(width, 3 * size)
+        self.out = nn.Linear(size, width, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        return self.out(F.scaled_dot_product_attention(q, k, v, is_causal=True))
+
+
+class Adapter(nn.Module):
+    def __init__(self, width: int, size: int) -> None:
+        super().__init__()
+        self.down = nn.Linear(width, size)
+        self.up = nn.Linear(size, width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.up(F.gelu(self.down(x)))
+
+
+class Recurrent(nn.Module):
+    """An LSTM or GRU reading along the text, projected back to the model's width."""
+
+    def __init__(self, kind: type, width: int, size: int) -> None:
+        super().__init__()
+        self.rnn = kind(width, size, batch_first=True)
+        self.out = nn.Linear(size, width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.out(self.rnn(x)[0])
+
+
+# type -> the strength it starts with. A recurrent branch is random, so it starts switched off.
+ADDITIONS = {"block": 1.0, "head": 1.0, "adapter": 1.0, "lstm": 0.0, "gru": 0.0}
+
+
+def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
+    """A new part for `model` (pass the untouched model), the same every time for the same spec."""
+    block = find_blocks(model)[spec["block"]]
+    kind = spec["type"]
+    weight = block.proj.weight
+    width = model.config.hidden_size
+    if kind == "block":
+        part = copy.deepcopy(block.module)
+        mlp = getattr(part, "mlp", None)
+        last = next((m for n in ("c_proj", "down_proj", "dense_4h_to_h") if (m := getattr(mlp, n, None)) is not None), None)
+        if last is None:
+            raise ValueError("Copying a block isn't supported for this model family.")
+        _zero(last)
+        _zero(part.get_submodule(block.proj_name[len(block.name) + 1:]))
+        return part.eval()
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(spec["seed"])
+        if kind == "head":
+            if not hasattr(block.attention, "c_attn"):
+                raise ValueError("Adding an attention head is only supported for GPT-2 style models.")
+            part = ExtraHead(width, width // block.heads)
+            _zero(part.out)
+        elif kind == "adapter":
+            part = Adapter(width, max(1, width // 8))
+            _zero(part.up)
+        elif kind in ("lstm", "gru"):
+            part = Recurrent(nn.LSTM if kind == "lstm" else nn.GRU, width, max(1, min(64, width // 4)))
+        else:
+            raise ValueError(f"Unknown part '{kind}'. Choose from {', '.join(ADDITIONS)}.")
+    return part.to(weight.device, weight.dtype).eval()
+
+
+def _zero(layer: nn.Module) -> None:
+    with torch.no_grad():
+        layer.weight.zero_()
+        if getattr(layer, "bias", None) is not None:
+            layer.bias.zero_()
+
+
+def mlp_layers(model: nn.Module, block: Block) -> Tuple[List[str], str]:
+    """The layers of a block's MLP: those that widen on the way in, and the one that reads them."""
+    names = dict(model.named_modules())
+    for ups, down in ((("c_fc",), "c_proj"), (("gate_proj", "up_proj"), "down_proj"), (("up_proj",), "down_proj"),
+                      (("dense_h_to_4h",), "dense_4h_to_h")):
+        full = [f"{block.name}.mlp.{n}" for n in ups]
+        if all(n in names for n in full) and f"{block.name}.mlp.{down}" in names:
+            return full, f"{block.name}.mlp.{down}"
+    raise ValueError("Widening the MLP isn't supported for this model family.")
 
 
 def describe(session: Any) -> Dict[str, Any]:
     out = []
-    for i, block in enumerate(find_blocks(session.active_model)):
+    model = session.active_model
+    for i, block in enumerate(find_blocks(model)):
         edit = session.blocks.get(str(i), {})
         out.append({
             "index": i,
@@ -104,8 +245,18 @@ def describe(session: Any) -> Dict[str, Any]:
             "heads": block.heads,
             "scales": [edit.get("heads", {}).get(str(h), 1.0) for h in range(block.heads)],
             "skipped": bool(edit.get("skip")),
+            "additions": [s for s in session.additions if s["block"] == i],
+            "mlp_size": _mlp_size(model, block),
         })
     return {"blocks": out, "default_prompt": session.meta.get("default_prompt", "")}
+
+
+def _mlp_size(model: nn.Module, block: Block) -> int:
+    try:
+        down = model.get_submodule(mlp_layers(model, block)[1])
+    except ValueError:
+        return 0
+    return down.weight.shape[0 if down.__class__.__name__ == "Conv1D" else 1]
 
 
 def _encode(session: Any, prompt: str) -> torch.Tensor:

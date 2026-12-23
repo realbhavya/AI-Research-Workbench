@@ -36,7 +36,10 @@ from app.engine.tracer import (
     run_trace,
 )
 from app.schemas import (
+    AddPartRequest,
     BlockRequest,
+    PartRequest,
+    WidenRequest,
     PromptRequest,
     AddSkipConnectionRequest,
     CheckoutBranchRequest,
@@ -277,16 +280,41 @@ def get_blocks(model_id: str):
 
 @app.post("/models/{model_id}/blocks/set")
 def set_block(model_id: str, req: BlockRequest):
+    return _block_change(model_id, req.run_eval,
+                         lambda s: s.set_block(req.block, head=req.head, scale=req.scale, skip=req.skip))
+
+
+def _block_change(model_id: str, run_eval: bool, change):
     try:
         session = registry.get(model_id)
         with undoable(session):
-            result = session.set_block(req.block, head=req.head, scale=req.scale, skip=req.skip)
-        if req.run_eval:
+            result = change(session)
+        if run_eval:
             result["impact_diff"] = run_eval_diff(session)
         _notify_sync({"event": "blocks_updated", "model_id": model_id})
         return result
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/blocks/add")
+def add_part(model_id: str, req: AddPartRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.add_part(req.block, req.type))
+
+
+@app.post("/models/{model_id}/blocks/strength")
+def set_part_strength(model_id: str, req: PartRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.set_part_strength(req.id, req.strength))
+
+
+@app.post("/models/{model_id}/blocks/remove")
+def remove_part(model_id: str, req: PartRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.remove_part(req.id))
+
+
+@app.post("/models/{model_id}/blocks/widen")
+def widen_mlp(model_id: str, req: WidenRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.widen_mlp(req.block, req.count))
 
 
 @app.post("/models/{model_id}/blocks/scan")

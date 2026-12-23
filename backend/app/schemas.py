@@ -304,3 +304,21 @@ class PromptRequest(BaseModel):
     prompt: str = Field(..., max_length=4000)
     answer: str = Field("", max_length=200)
     max_new_tokens: int = Field(20, ge=1, le=200)
+
+
+class AddPartRequest(BaseModel):
+    block: int
+    type: str
+    run_eval: bool = False
+
+
+class PartRequest(BaseModel):
+    id: str
+    strength: float = 1.0
+    run_eval: bool = False
+
+
+class WidenRequest(BaseModel):
+    block: int
+    count: int = 16
+    run_eval: bool = False

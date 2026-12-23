@@ -12,7 +12,7 @@ const PLAIN: LinkState = { scale: 1, prune: 0, cut: false, bypass: false };
 const SIDE = 8; // neurons shown per side
 
 /** A slider that only sends its value when you let go. */
-const Release: React.FC<{
+export const Release: React.FC<{
   label: string;
   value: number;
   min: number;

@@ -509,6 +509,74 @@ for mid, folder in (("bg", d), ("bl", llama)):
     for bad in ({"block": 9, "skip": True}, {"block": 0, "head": 7, "scale": 0.0}, {"block": 0, "head": 0}):
         post(f"/models/{mid}/blocks/set", status=400, **bad)
 
+# -------- architecture surgery --------
+def exported_says(s, mid, name):
+    path = Path(post(f"/models/{mid}/export", export_name=name)["path"])
+    q = subprocess.run([sys.executable, "infer.py"], cwd=path, capture_output=True, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+    assert q.returncode == 0, q.stderr[-1500:]
+    ids = s.tokenizer(s.meta["default_prompt"], return_tensors="pt")["input_ids"]
+    want = s.tokenizer.decode(s.active_model.generate(ids, max_new_tokens=12, do_sample=False, pad_token_id=s.tokenizer.pad_token_id)[0], skip_special_tokens=True)
+    assert f"Output: {want}" in q.stdout, (name, want, q.stdout)
+
+
+for mid, folder, kinds_ok in (("ag", d, ("block", "adapter", "head", "lstm", "gru")),
+                              ("al", llama, ("block", "adapter", "lstm", "gru"))):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    clean = logits()
+    names = list(s.layer_names)
+    for i, kind in enumerate(kinds_ok):
+        part = post(f"/models/{mid}/blocks/add", block=i % 2, type=kind)
+        assert torch.allclose(logits(), clean, atol=1e-6), (mid, kind, "adding a part must change nothing")
+    post(f"/models/{mid}/blocks/widen", block=0, count=4)
+    assert torch.allclose(logits(), clean, atol=1e-6), "widening must change nothing"
+    assert s.layer_names == names, "added parts must not rename or renumber layers"
+    assert c.get(f"/models/{mid}/blocks").json()["blocks"][0]["mlp_size"] > c.get(f"/models/{mid}/blocks").json()["blocks"][1]["mlp_size"]
+
+    for spec in list(s.additions):
+        if spec["type"] in ("lstm", "gru"):  # random weights: off until turned up
+            post(f"/models/{mid}/blocks/strength", id=spec["id"], strength=1.0)
+    changed = logits()
+    assert not torch.allclose(changed, clean), "a recurrent branch turned up must change the output"
+
+    # generation must equal a plain loop over the whole text, i.e. no stale cache
+    grown = ids
+    for _ in range(4):
+        with torch.no_grad():
+            grown = torch.cat([grown, s.active_model(grown, use_cache=False).logits[:, -1].argmax(-1, keepdim=True)], 1)
+    made = s.active_model.generate(ids, max_new_tokens=4, do_sample=False, pad_token_id=s.tokenizer.pad_token_id)
+    assert torch.equal(made[:, :grown.shape[1]], grown), (made, grown)
+
+    post(f"/models/{mid}/branches/commit", name="grown")
+    exported_says(s, mid, f"parts_{mid}")
+    # the script log replays these edits on a fresh copy
+    post(f"/models/{mid}/blocks/set", block=1, head=0, scale=0.5)
+    log = "\n".join(s.script_lines)
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    res = post(f"/models/{mid}r/script/run", script=log)
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, logits()), ("replay", res, log)
+    post(f"/models/{mid}/blocks/set", block=1, head=0, scale=1.0)
+
+    for spec in list(s.additions):
+        post(f"/models/{mid}/blocks/remove", id=spec["id"])
+    assert not s.additions and s.active_model.generation_config.use_cache == s.base_model.generation_config.use_cache
+    assert torch.allclose(logits(), clean, atol=1e-6)
+    post(f"/models/{mid}/undo")
+    assert len(s.additions) == 1
+    post(f"/models/{mid}/branches/checkout", name="grown")
+    assert torch.allclose(logits(), changed), "branch reload"
+    post(f"/models/{mid}/eval")
+    for bad in ({"block": 0, "type": "nope"}, {"block": 7, "type": "block"}):
+        post(f"/models/{mid}/blocks/add", status=400, **bad)
+    post(f"/models/{mid}/blocks/widen", status=400, block=0, count=200)
+post("/models/al/blocks/add", status=400, block=0, type="head")
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

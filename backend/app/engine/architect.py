@@ -2,6 +2,7 @@ import ast
 import copy
 import inspect
 import json
+import shutil
 import math
 import re
 import subprocess
@@ -101,6 +102,11 @@ ALLOWED_SCRIPT_METHODS = {
     "insert_layer",
     "remove_layer",
     "add_neurons",
+    "set_block",
+    "add_part",
+    "set_part_strength",
+    "remove_part",
+    "widen_mlp",
     "apply_dormancy",
     "set_steering_vector",
     "remove_steering_vector",
@@ -880,6 +886,7 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
         "links": copy.deepcopy(session.links),
         "inserts": copy.deepcopy(session.inserts),
         "blocks": copy.deepcopy(session.blocks),
+        "additions": copy.deepcopy(session.additions),
         "steering_vectors": {
             k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
             for k, v in session.steering_vectors.items()
@@ -907,6 +914,7 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.links = copy.deepcopy(snap["links"])
     session.inserts = copy.deepcopy(snap["inserts"])
     session.blocks = copy.deepcopy(snap["blocks"])
+    session.additions = copy.deepcopy(snap["additions"])
     session.steering_vectors = {
         k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
         for k, v in snap["steering_vectors"].items()
@@ -1080,6 +1088,7 @@ def revert_architecture(session: ModelSession, to_base: bool = False) -> Dict[st
         session.inserts.clear()
         session.links.clear()
         session.blocks.clear()
+        session.additions.clear()
         session.active_model = copy.deepcopy(session.base_model).to(session.device).eval()
         session.layer_names = session._discover_layers(session.active_model)
         session.paired_next = session._infer_paired_layers()
@@ -1362,6 +1371,15 @@ def export_standalone_package(
         torch.save({k: v.cpu() for k, v in session.extra_conn_weights.items()}, pkg_dir / "skips.pt")
         files_written.append("skips.pt")
 
+    if session.blocks or session.additions:
+        # the export runs the same hook code as the workbench
+        shutil.copyfile(llm.__file__, pkg_dir / "llm_edits.py")
+        files_written.append("llm_edits.py")
+    if session.additions:
+        torch.save({s["id"]: {k: v.cpu() for k, v in session.parts[s["id"]].state_dict().items()}
+                    for s in session.additions}, pkg_dir / "additions.pt")
+        files_written.append("additions.pt")
+
     config = {
         "model_id": session.model_id,
         "model_key": session.model_key,
@@ -1387,7 +1405,8 @@ def export_standalone_package(
         "extra_connections": copy.deepcopy(session.extra_connections),
         "links": copy.deepcopy(session.links),
         "inserts": copy.deepcopy(session.inserts),
-        "blocks": llm.export_spec(session.active_model, session.blocks),
+        "blocks": copy.deepcopy(session.blocks),
+        "additions": copy.deepcopy(session.additions),
         "total_params": sum(p.numel() for p in session.active_model.parameters()),
     }
     (pkg_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -1411,6 +1430,16 @@ def export_standalone_package(
         "HERE = Path(__file__).resolve().parent",
         'cfg = json.loads((HERE / "config.json").read_text(encoding="utf-8"))',
         *build,
+        "",
+        "# Added parts are built while the model is still its original shape.",
+        'additions = cfg.get("additions", [])',
+        "parts = {}",
+        "if additions:",
+        "    import llm_edits",
+        '    saved = torch.load(HERE / "additions.pt", map_location="cpu")',
+        "    for spec in additions:",
+        '        parts[spec["id"]] = llm_edits.build(model, spec)',
+        '        parts[spec["id"]].load_state_dict(saved[spec["id"]])',
         "",
         'weights_path = HERE / cfg["weights_file"]',
         'if cfg["weights_file"].endswith(".safetensors"):',
@@ -1509,25 +1538,6 @@ def export_standalone_package(
         'involved = set(cfg.get("soft_masks", {})) | set(cfg.get("steering_vectors", {}))',
         'involved |= {c[k] for c in conns for k in ("source_layer", "target_layer")}',
         "modules = dict(model.named_modules())",
-        "",
-        "def scale_heads(width, scales):",
-        "    def hook(_m, inp):",
-        "        x = inp[0].clone()",
-        "        for head, scale in scales.items():",
-        "            x[..., int(head) * width:(int(head) + 1) * width] *= scale",
-        "        return (x,) + inp[1:]",
-        "    return hook",
-        "",
-        "def skip_block(_m, args, kwargs, out):",
-        "    hidden = args[0] if args else kwargs['hidden_states']",
-        "    return (hidden,) + out[1:] if isinstance(out, tuple) else hidden",
-        "",
-        "# Attention heads switched off or scaled, and skipped blocks.",
-        'for spec in cfg.get("blocks", []):',
-        '    if spec["heads"]:',
-        '        modules[spec["proj"]].register_forward_pre_hook(scale_heads(spec["width"], spec["heads"]))',
-        '    if spec["skip"]:',
-        '        modules[spec["block"]].register_forward_hook(skip_block, with_kwargs=True)',
         "# Same order as the workbench: arrow controls, then added layers, then skips and mutes.",
         'for layer, link in cfg.get("links", {}).items():',
         "    modules[layer].register_forward_hook(link_hook(link))",
@@ -1536,6 +1546,13 @@ def export_standalone_package(
         '        lambda _m, inp, n=ins["name"]: (modules[n](inp[0]),) + inp[1:])',
         "for layer in involved & set(modules):",
         "    modules[layer].register_forward_hook(make_hook(layer))",
+        "",
+        "# Attention heads, skipped blocks and added parts.",
+        'if cfg.get("blocks") or additions:',
+        "    import llm_edits",
+        '    llm_edits.install(model, cfg.get("blocks", {}), additions, parts)',
+        "if additions:",
+        "    model.generation_config.use_cache = False",
         "",
         f'print("Export:", {safe_name!r})',
     ]

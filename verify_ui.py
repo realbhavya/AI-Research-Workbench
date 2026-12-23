@@ -197,6 +197,19 @@ with sync_playwright() as p:
     page.wait_for_timeout(1500)
     check("undo restores the head", heads.nth(1).get_attribute("aria-pressed") == "false")
 
+    page.get_by_label("Add to block 0").select_option("lstm")
+    page.wait_for_timeout(2000)
+    check("an added part is listed with a strength slider",
+          page.locator(".block-part input[type=range]").count() == 1)
+    page.get_by_label("Add to block 1").select_option("widen")
+    page.wait_for_timeout(2000)
+    widened = page.get_by_label("Add to block 1").inner_text()
+    check("widening the MLP shows the new size", "now 80" in widened, widened)
+    page.screenshot(path=str(SHOTS / "parts.png"))
+    page.locator(".block-part").get_by_role("button", name="Remove").click()
+    page.wait_for_timeout(1500)
+    check("an added part can be removed", page.locator(".block-part").count() == 0)
+
     page.set_viewport_size({"width": 600, "height": 800})
     page.evaluate("document.activeElement.blur()")
     page.locator("body").press("2")

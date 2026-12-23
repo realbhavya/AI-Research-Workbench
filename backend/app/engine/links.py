@@ -72,6 +72,35 @@ def _resized(layer: nn.Linear, n_in: int, n_out: int) -> nn.Linear:
     return new.eval()
 
 
+def widen(model: nn.Module, grow_out: List[str], grow_in: str, count: int) -> None:
+    """Adds `count` neurons to the inside of an MLP (Linear or Conv1D layers).
+
+    Incoming weights are small and random so training can use the neurons; outgoing weights
+    are zero, so the output is unchanged.
+    """
+    for name, outputs in [(n, True) for n in grow_out] + [(grow_in, False)]:
+        parent, _, leaf = name.rpartition(".")
+        holder = model.get_submodule(parent)
+        old = holder._modules[leaf]
+        conv1d = old.__class__.__name__ == "Conv1D"
+        w = old.weight.detach()
+        w = w.T if conv1d else w  # (out, in) from here on
+        n_out, n_in = w.shape
+        big = w.new_zeros((n_out + count, n_in) if outputs else (n_out, n_in + count))
+        big[:n_out, :n_in] = w
+        if outputs:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(n_out)
+                big[n_out:] = torch.randn(count, n_in).to(w) * 0.02
+        old.weight = nn.Parameter(big.T.contiguous() if conv1d else big)
+        if outputs and old.bias is not None:
+            old.bias = nn.Parameter(torch.cat([old.bias.detach(), old.bias.new_zeros(count)]))
+        if conv1d:
+            old.nf = old.weight.shape[1]
+        else:
+            old.out_features, old.in_features = old.weight.shape
+
+
 def grow_layers(model: nn.Module, layer: str, next_layer: str, count: int) -> None:
     """Adds `count` outputs to `layer` and matching inputs to `next_layer`. Either name may be None."""
     for name, is_source in ((layer, True), (next_layer, False)):

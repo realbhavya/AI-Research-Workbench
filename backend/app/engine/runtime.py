@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from app.engine import kinds
 from app.engine import llm
-from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through
+from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through, widen
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import TOY_KEYS, build_toy_model
 
@@ -255,7 +255,9 @@ def _apply_physical_slice_pair(
 
 
 def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
-    if op.get("op") == "grow":
+    if op.get("op") == "widen":
+        widen(model, op["grow_out"], op["grow_in"], op["count"])
+    elif op.get("op") == "grow":
         grow_layers(model, op["layer"], op["next_layer"], op["count"])
     else:
         _apply_physical_slice_pair(model, op["layer"], op["next_layer"], op["keep"])
@@ -295,6 +297,8 @@ class ModelSession:
         self.links: Dict[str, Dict[str, Any]] = {}      # layer -> how its incoming arrow is applied
         self.inserts: List[Dict[str, Any]] = []         # layers added on an arrow
         self.blocks: Dict[str, Dict[str, Any]] = {}     # Transformer heads and blocks, see llm.py
+        self.additions: List[Dict[str, Any]] = []       # parts added to a Transformer, see llm.py
+        self.parts: Dict[str, nn.Module] = {}           # their modules, by id
         self.base_model, self.meta = self._load_base_model()
         self.base_model = self.base_model.to("cpu").eval()
         self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
@@ -512,7 +516,13 @@ class ModelSession:
 
             self._hooks.append(get_module(self.active_model, ins["before"]).register_forward_pre_hook(_feed))
 
-        self._hooks.extend(llm.install(self.active_model, self.blocks))
+        for spec in self.additions:
+            if spec["id"] not in self.parts:
+                self.parts[spec["id"]] = llm.build(self.base_model, spec).to(self.device)
+        self._hooks.extend(llm.install(self.active_model, self.blocks, self.additions, self.parts))
+        if getattr(self.active_model, "generation_config", None) is not None:
+            # added parts don't keep a text cache, so generate the slow, exact way while any exist
+            self.active_model.generation_config.use_cache = not self.additions
 
         for name in self.layer_names:
             mask = self.soft_masks.get(name)
@@ -763,7 +773,7 @@ class ModelSession:
 
     def added_io(self) -> Tuple[int, int]:
         """How many model inputs and outputs have been added."""
-        grows = [s for s in self.slices if s.get("op") == "grow"]
+        grows = [s for s in self.slices if s.get("op") == "grow"]  # "widen" stays inside the model
         return (sum(s["count"] for s in grows if s["layer"] is None),
                 sum(s["count"] for s in grows if s["next_layer"] is None))
 
@@ -894,6 +904,81 @@ class ModelSession:
         self.script_lines.append(f"session.set_block({block}, {args})")
         return {"block": block, "edit": self.blocks.get(str(block))}
 
+    def add_part(self, block: int, kind: str, part_id: Optional[str] = None) -> Dict[str, Any]:
+        """Adds a copied block, attention head, adapter or LSTM/GRU branch at a Transformer block."""
+        blocks = llm.find_blocks(self.active_model)
+        if not 0 <= block < len(blocks):
+            raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
+        if kind not in llm.ADDITIONS:
+            raise ValueError(f"Unknown part '{kind}'. Choose from {', '.join(llm.ADDITIONS)}.")
+        if len(self.additions) >= 8:
+            raise ValueError("Remove a part first; 8 is the most one model can carry.")
+        taken = {s["id"] for s in self.additions} | set(self.parts)
+        number = next(i for i in range(1, 10_000) if f"a{i}" not in taken)
+        if part_id is None:
+            part_id = f"a{number}"
+        validate_name(part_id, "part id")
+        if part_id in {s["id"] for s in self.additions}:
+            raise ValueError(f"'{part_id}' is already used.")
+        spec = {"id": part_id, "type": kind, "block": block, "strength": llm.ADDITIONS[kind], "seed": block * 1000 + number}
+        self.parts[part_id] = llm.build(self.base_model, spec).to(self.device)  # fails here if unsupported
+        self.additions.append(spec)
+        self._install_hooks()
+        self.script_lines.append(f"session.add_part({block}, {kind!r}, part_id={part_id!r})")
+        return dict(spec)
+
+    def set_part_strength(self, part_id: str, strength: float) -> Dict[str, Any]:
+        spec = next((s for s in self.additions if s["id"] == part_id), None)
+        if spec is None:
+            raise KeyError(f"There is no added part '{part_id}'.")
+        if not -5.0 <= float(strength) <= 5.0:
+            raise ValueError("strength must be between -5 and 5.")
+        spec["strength"] = float(strength)
+        self._install_hooks()
+        self.script_lines.append(f"session.set_part_strength({part_id!r}, {spec['strength']})")
+        return dict(spec)
+
+    def remove_part(self, part_id: str) -> Dict[str, Any]:
+        kept = [s for s in self.additions if s["id"] != part_id]
+        if len(kept) == len(self.additions):
+            raise KeyError(f"There is no added part '{part_id}'.")
+        self.additions = kept
+        self._install_hooks()
+        self.script_lines.append(f"session.remove_part({part_id!r})")
+        return {"removed": part_id}
+
+    def widen_mlp(self, block: int, count: int = 16) -> Dict[str, Any]:
+        """Adds neurons inside a block's MLP without changing what the model says."""
+        blocks = llm.find_blocks(self.active_model)
+        if not 0 <= block < len(blocks):
+            raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
+        if not 1 <= count <= 256:
+            raise ValueError("Add between 1 and 256 neurons at a time.")
+        ups, down = llm.mlp_layers(self.active_model, blocks[block])
+        for name in ups + [down]:
+            if name in self.precision_map:
+                raise ValueError(f"Set '{name}' back to FP32 first.")
+            if name in self.links or any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
+                raise ValueError(f"Remove the arrow controls and skip wires on '{name}' first.")
+        original = get_layer_dims(get_module(self.base_model, down))[0]
+        if get_layer_dims(get_module(self.active_model, down))[0] + count > 2 * original:
+            raise ValueError(f"An MLP can be at most twice its original {original} neurons.")
+        self._clear_hooks()
+        op = {"op": "widen", "grow_out": ups, "grow_in": down, "count": count}
+        _apply_shape_op(self.active_model, op)
+        for name in ups:
+            self.orig_out_map[name] = self.orig_out_map[name] + [-1] * count
+            if name in self.soft_masks:
+                self.soft_masks[name] = torch.cat([self.soft_masks[name], torch.ones(count)])
+            if name in self.steering_vectors:
+                vec = self.steering_vectors[name]["vector"]
+                self.steering_vectors[name]["vector"] = torch.cat([vec, torch.zeros(count)])
+        self.orig_in_map[down] = self.orig_in_map[down] + [-1] * count
+        self.slices.append(op)
+        self._install_hooks()
+        self.script_lines.append(f"session.widen_mlp({block}, {count})")
+        return {"block": block, "added": count}
+
     def insert_layer(self, before: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""
         if before not in self.layer_names:
@@ -924,7 +1009,7 @@ class ModelSession:
             raise KeyError(f"'{name}' is not an added layer.")
         if any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
             raise ValueError(f"Remove the skip wires on '{name}' first.")
-        if any(name in (s["layer"], s["next_layer"]) for s in self.slices):
+        if any(name in (s.get("layer"), s.get("next_layer")) for s in self.slices):
             raise ValueError(f"'{name}' is part of a physical slice; undo the slice first.")
         self._clear_hooks()
         self.inserts.remove(ins)
@@ -1338,6 +1423,7 @@ class ModelSession:
             "links": self.links,
             "inserts": self.inserts,
             "blocks": self.blocks,
+            "additions": self.additions,
             "extra_connections": self.extra_connections,
             "dormancy_meta": self.dormancy_meta,
             "edge_soft_mutes": self.edge_soft_mutes,
@@ -1394,6 +1480,7 @@ class ModelSession:
         self.inserts = copy.deepcopy(meta.get("inserts", []))
         self.links = copy.deepcopy(meta.get("links", {}))
         self.blocks = copy.deepcopy(meta.get("blocks", {}))
+        self.additions = copy.deepcopy(meta.get("additions", []))
         add_inserted(rebuilt, self.inserts)
         self.layer_names = self._discover_layers(rebuilt)
         self.paired_next = self._infer_paired_layers_for(rebuilt)
