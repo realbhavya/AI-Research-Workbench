@@ -264,6 +264,26 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Add my part").click()
     message = toast()
     check("unsafe code is refused with a reason", "Disallowed" in message, message)
+    for _ in range(8):
+        page.locator(".block-part").get_by_role("button", name="Remove").first.click() \
+            if page.locator(".block-part").get_by_role("button", name="Remove").count() else None
+        page.wait_for_timeout(700)
+    api("/models/load", {"model_key": tiny, "model_id": "gpt2size", "device": "cpu", "source_type": "huggingface",
+                         "local_files_only": True})
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    tab("Model")
+    side("gpt2size")
+    page.wait_for_timeout(1500)
+    page.get_by_text("Change the model's size").click()
+    page.get_by_label("context length (tokens)").fill("128")
+    page.get_by_label("New words").fill("Zorb")
+    page.get_by_role("button", name="Rebuild").click()
+    page.wait_for_timeout(2000)
+    check("the model can be rebuilt with new sizes and words",
+          page.get_by_text("including yours: Zorb").count() == 1
+          and page.get_by_label("context length (tokens)").input_value() == "128", toast())
+    page.screenshot(path=str(SHOTS / "size.png"))
 
     page.set_viewport_size({"width": 600, "height": 800})
     page.evaluate("document.activeElement.blur()")

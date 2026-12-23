@@ -75,6 +75,60 @@ def set_layout(model: nn.Module, order: List[int]) -> None:
         model.config.layer_types = [types[i] for i in order]
 
 
+def context_length(model: nn.Module) -> int:
+    return int(getattr(model.config, "max_position_embeddings", None) or 1_000_000)
+
+
+def sizes(model: nn.Module) -> Dict[str, int]:
+    cfg = model.config
+    mlp = getattr(cfg, "intermediate_size", None) or getattr(cfg, "n_inner", None) or 4 * cfg.hidden_size
+    return {"context": context_length(model), "hidden": int(cfg.hidden_size),
+            "heads": int(cfg.num_attention_heads), "mlp": int(mlp), "vocab": int(cfg.vocab_size)}
+
+
+def resize(model: nn.Module, op: Dict[str, Any]) -> None:
+    """Rebuilds the model with new sizes, in place, copying every weight that still fits.
+    `op` may set context, hidden, heads, mlp and vocab. New entries are random but seeded, so
+    replaying the same change gives the same model.
+
+    ponytail: weights are copied by position, which scrambles heads when the width or head count
+    changes; the result needs retraining either way.
+    """
+    cfg = copy.deepcopy(model.config)
+    if "context" in op:
+        cfg.max_position_embeddings = op["context"]
+    hidden = op.get("hidden", cfg.hidden_size)
+    heads = op.get("heads", cfg.num_attention_heads)
+    if "hidden" in op or "heads" in op:
+        if "mlp" not in op and getattr(cfg, "intermediate_size", None):
+            cfg.intermediate_size = max(1, round(cfg.intermediate_size * hidden / cfg.hidden_size))
+        cfg.hidden_size, cfg.num_attention_heads = hidden, heads
+        if getattr(cfg, "head_dim", None):
+            cfg.head_dim = hidden // heads
+        groups = getattr(cfg, "num_key_value_heads", None)
+        if groups:
+            cfg.num_key_value_heads = next(g for g in range(min(groups, heads), 0, -1) if heads % g == 0)
+    if "mlp" in op:
+        setattr(cfg, "intermediate_size" if getattr(cfg, "intermediate_size", None) else "n_inner", op["mlp"])
+    if "vocab" in op:
+        cfg.vocab_size = op["vocab"]
+
+    old = next(model.parameters())
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        new = type(model)(cfg)
+    state = new.state_dict()
+    for name, value in model.state_dict().items():
+        if name in state:
+            fits = tuple(slice(0, min(a, b)) for a, b in zip(value.shape, state[name].shape))
+            state[name][fits] = value[fits].to(state[name])
+    new.load_state_dict(state)
+    new.generation_config = getattr(model, "generation_config", None)
+    new.to(old.device, old.dtype).train(model.training)
+    model.__dict__.clear()
+    model.__dict__.update(new.__dict__)
+
+
 def head_width(block: Block) -> int:
     w = block.proj.weight
     inputs = w.shape[0] if block.proj.__class__.__name__ == "Conv1D" else w.shape[1]
@@ -399,7 +453,8 @@ def describe(session: Any) -> Dict[str, Any]:
             "mlp_size": _mlp_size(model, block),
         })
     lora = next((s for s in session.additions if s["type"] == "lora"), None)
-    return {"blocks": out, "lora": lora, "default_prompt": session.meta.get("default_prompt", "")}
+    words = [w for op in session.slices if op.get("op") == "resize" for w in op.get("words", [])]
+    return {"blocks": out, "lora": lora, "sizes": sizes(model), "words": words, "default_prompt": session.meta.get("default_prompt", "")}
 
 
 def _mlp_size(model: nn.Module, block: Block) -> int:
@@ -410,12 +465,13 @@ def _mlp_size(model: nn.Module, block: Block) -> int:
     return down.weight.shape[0 if down.__class__.__name__ == "Conv1D" else 1]
 
 
-def _encode(session: Any, prompt: str) -> torch.Tensor:
-    ids = session.tokenizer(prompt, return_tensors="pt")["input_ids"]
+def _encode(session: Any, prompt: str, tokenizer: Any = None, model: nn.Module = None) -> torch.Tensor:
+    ids = (tokenizer or session.tokenizer)(prompt, return_tensors="pt")["input_ids"]
     if ids.shape[1] == 0:
         raise ValueError("Type a prompt first.")
-    if ids.shape[1] > MAX_TOKENS:
-        raise ValueError(f"The prompt is {ids.shape[1]} tokens long; the limit is {MAX_TOKENS}.")
+    limit = min(MAX_TOKENS, context_length(model or session.active_model))
+    if ids.shape[1] > limit:
+        raise ValueError(f"The prompt is {ids.shape[1]} tokens long; the limit is {limit}.")
     return ids.to(session.device)
 
 
@@ -426,16 +482,23 @@ def _next_probs(model: nn.Module, ids: torch.Tensor) -> torch.Tensor:
 
 def compare(session: Any, prompt: str, max_new_tokens: int = 20) -> Dict[str, Any]:
     """What the original and the edited model say next."""
-    ids = _encode(session, prompt)
     tok = session.tokenizer
     result: Dict[str, Any] = {}
     probs = {}
-    for label, model in (("before", session.base_model.to(session.device)), ("after", session.active_model)):
-        with torch.no_grad():
-            gen = model.generate(ids, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok.pad_token_id)
-        result[label] = tok.decode(gen[0, ids.shape[1]:], skip_special_tokens=True)
+    # the original only knows its own words and its own context length
+    for label, model, reader in (("before", session.base_model.to(session.device), session.base_tokenizer),
+                                 ("after", session.active_model, tok)):
+        ids = _encode(session, prompt, reader, model)
+        room = min(max_new_tokens, context_length(model) - ids.shape[1])
+        result[label] = ""
+        if room > 0:
+            with torch.no_grad():
+                gen = model.generate(ids, max_new_tokens=room, do_sample=False, pad_token_id=tok.pad_token_id)
+            result[label] = tok.decode(gen[0, ids.shape[1]:], skip_special_tokens=True)
         probs[label] = _next_probs(model, ids)
     session.base_model.to("cpu")
+    size = max(len(p) for p in probs.values())
+    probs = {k: F.pad(p, (0, size - len(p))) for k, p in probs.items()}
     top = torch.cat([probs[k].topk(5).indices for k in ("before", "after")]).tolist()
     result["next"] = [
         {"token": tok.decode([t]), "before": float(probs["before"][t]), "after": float(probs["after"][t])}

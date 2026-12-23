@@ -856,6 +856,57 @@ assert "after it" in post("/models/pc/blocks/add", block=0, type="code", code=go
 assert "warning" not in post("/models/pc/blocks/add", block=1, type="code", code=good + "x * 2")
 post("/models/pc/blocks/teach", status=400, examples=lines, target="parts")  # no weights to train
 
+# -------- change the model's sizes --------
+for mid, folder in (("zg", three["three_gpt2"]), ("zl", three["three_llama"])):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    def size():
+        return sum(p.numel() for p in s.active_model.parameters())
+
+    def now():
+        return c.get(f"/models/{mid}/blocks").json()["sizes"]
+
+    clean, full, was = logits(), size(), now()
+    post(f"/models/{mid}/blocks/resize", context=128)
+    assert now()["context"] == 128 and torch.allclose(logits(), clean, atol=1e-6), "a longer context keeps old answers"
+    post(f"/models/{mid}/blocks/resize", words=["Zorb"])
+    assert s.tokenizer("Zorb")["input_ids"] != s.base_tokenizer("Zorb")["input_ids"] and now()["vocab"] >= was["vocab"]
+    post(f"/models/{mid}/blocks/resize", mlp=was["mlp"] + 16)
+    assert now()["mlp"] == was["mlp"] + 16 and size() > full
+    post(f"/models/{mid}/blocks/resize", hidden=24, heads=4)
+    assert (now()["hidden"], now()["heads"]) == (24, 4) and not torch.allclose(logits()[..., :32], clean[..., :32])
+    wide = logits()
+    said = post(f"/models/{mid}/blocks/generate", prompt="Hello Zorb world", max_new_tokens=3)
+    assert "after" in said
+    post(f"/models/{mid}/eval")
+    post(f"/models/{mid}/trace/run")
+    post(f"/models/{mid}/blocks/layout", order=[0, 2])
+    short = logits()
+    post(f"/models/{mid}/branches/commit", name="resized")
+    exported_says(s, mid, f"resized_{mid}")
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    res = post(f"/models/{mid}r/script/run", script="\n".join(s.script_lines))
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, short, atol=1e-5), ("replay", res)
+    for _ in range(5):
+        post(f"/models/{mid}/undo")
+    assert torch.equal(logits(), clean) and now() == was and s.tokenizer is s.base_tokenizer, "undo"
+    post(f"/models/{mid}/branches/checkout", name="resized")
+    assert torch.allclose(logits(), short, atol=1e-6) and "Zorb" in s.tokenizer.get_vocab(), "branch reload"
+    # parts and switches work on the resized model, and block sizes changes
+    post(f"/models/{mid}/blocks/add", block=0, type="replace", target="attn", using="gru")
+    post(f"/models/{mid}/blocks/resize", status=400, hidden=32)
+    post(f"/models/{mid}/blocks/remove", id=s.additions[0]["id"])
+    for bad in (dict(hidden=25), dict(hidden=4000), dict(context=4), dict(words=["The"]), dict(words=[" "]), dict()):
+        post(f"/models/{mid}/blocks/resize", status=400, **bad)
+    post(f"/models/{mid}/blocks/widen", block=0, count=2)
+    post(f"/models/{mid}/blocks/resize", status=400, context=96)
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult } from "../api";
+import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult, ModelSizes } from "../api";
 import { ModelChange, Release } from "./ArrowPanel";
+import { ModelSize } from "./ModelSize";
 import { PartCode } from "./PartCode";
 
 const PARTS: Record<string, string> = {
@@ -44,6 +45,7 @@ export const BlocksView: React.FC<{
   const [target, setTarget] = useState<"lora" | "parts">("lora");
   const [progress, setProgress] = useState("");
   const stop = useRef(false);
+  const [shape, setShape] = useState<{ sizes: ModelSizes; words: string[] } | null>(null);
   const [open, setOpen] = useState<number[]>([]);
   const [warning, setWarning] = useState("");
   const [copying, setCopying] = useState<Record<string, string>>({});
@@ -56,6 +58,7 @@ export const BlocksView: React.FC<{
       (r) => {
         setBlocks(r.blocks);
         setLora(r.lora);
+        setShape({ sizes: r.sizes, words: r.words });
         setPrompt((p) => p || r.default_prompt);
       },
       (err) => notify(err.message, true)
@@ -272,6 +275,10 @@ export const BlocksView: React.FC<{
           where === "beside" ? { type: "code", code } : { type: "replace", target: where, using: "code", code },
           `Your part was added to block ${block}. Turn its strength up to use it.`)} />
       {warning && <div className="card">Warning: {warning}</div>}
+      {shape && (
+        <ModelSize sizes={shape.sizes} words={shape.words} disabled={!!busy}
+          onApply={(changes) => change(() => api.editParts(modelId, "resize", changes), "Model rebuilt. Undo brings the old one back.")} />
+      )}
 
       <label className="row dim">
         Clicking a head sets it to

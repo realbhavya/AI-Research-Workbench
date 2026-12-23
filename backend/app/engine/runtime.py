@@ -283,6 +283,8 @@ def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
         widen(model, op["grow_out"], op["grow_in"], op["count"])
     elif op.get("op") == "layout":
         llm.set_layout(model, op["order"])
+    elif op.get("op") == "resize":
+        llm.resize(model, op)
     elif op.get("op") == "grow":
         grow_layers(model, op["layer"], op["next_layer"], op["count"])
     else:
@@ -290,7 +292,7 @@ def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
 
 
 # shape ops that change which layers exist, not just their neuron counts
-STRUCTURAL_OPS = ("layout",)
+STRUCTURAL_OPS = ("layout", "resize")
 
 
 def _auto_device(requested: Optional[str]) -> str:
@@ -328,6 +330,7 @@ class ModelSession:
         self.inserts: List[Dict[str, Any]] = []         # layers added on an arrow
         self.blocks: Dict[str, Dict[str, Any]] = {}     # Transformer heads and blocks, see llm.py
         self.additions: List[Dict[str, Any]] = []       # parts added to a Transformer, see llm.py
+        self._words: List[str] = []                     # words added to the vocabulary
         self._reference: Optional[Tuple[List[Dict[str, Any]], nn.Module]] = None
         self.slices: List[Dict[str, Any]] = []          # shape changes, replayed in order
         self.parts: Dict[str, nn.Module] = {}           # their modules, by id
@@ -437,7 +440,7 @@ class ModelSession:
                 f"'{repo_or_path}' only has old-style pickle weights, which can run code when opened. "
                 "Pick a model that ships .safetensors files."
             ) from exc
-        self.tokenizer = tok
+        self.tokenizer = self.base_tokenizer = tok
         arch = getattr(model.config, "model_type", "causal_lm")
         return model, {
             "task": "causal_lm",
@@ -530,6 +533,17 @@ class ModelSession:
                     pairs[name] = nxt
         return {a: b for a, b in pairs.items() if self._plain(self.base_model, a) and self._plain(self.base_model, b)}
 
+    def _sync_tokenizer(self) -> None:
+        """New words belong to the current shape, so undo and branches bring the right ones."""
+        words = [w for op in self.slices if op.get("op") == "resize" for w in op.get("words", [])]
+        if words == self._words:
+            return
+        self.tokenizer = self.base_tokenizer
+        if words:
+            self.tokenizer = copy.deepcopy(self.base_tokenizer)
+            self.tokenizer.add_tokens(words)
+        self._words = words
+
     # -------------------- Hooks: Soft Masks + Skip Connections --------------------
 
     def _clear_hooks(self) -> None:
@@ -539,6 +553,7 @@ class ModelSession:
 
     def _install_hooks(self) -> None:
         self._clear_hooks()
+        self._sync_tokenizer()
         skip_buf: Dict[str, torch.Tensor] = {}
 
         src_conns: Dict[str, List[Dict[str, Any]]] = {}
@@ -1030,6 +1045,65 @@ class ModelSession:
         self._install_hooks()
         self.script_lines.append(f"session.set_layout({order})")
         return {"blocks": len(order)}
+
+    def resize_model(
+        self, context: Optional[int] = None, hidden: Optional[int] = None, heads: Optional[int] = None,
+        mlp: Optional[int] = None, words: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Changes the model's sizes and adds words. Weights that still fit are kept."""
+        llm.find_blocks(self.active_model)
+        if self.blocks or self.additions or self.soft_masks and any((v == 0).any() for v in self.soft_masks.values()) \
+                or self.links or self.inserts or self.extra_connections or self.steering_vectors or self.precision_map \
+                or any(self.edge_soft_mutes.values()) or any(s.get("op") not in STRUCTURAL_OPS for s in self.slices):
+            raise ValueError("Change the sizes on an otherwise unedited model: remove switches, added parts, "
+                             "mutes and widened layers first (moved blocks and changed facts can stay).")
+        now, base = llm.sizes(self.active_model), llm.sizes(self.base_model)
+        op: Dict[str, Any] = {"op": "resize"}
+        for key, value, low, high in (
+            ("context", context, 32, max(64, min(4 * base["context"], 8192))),
+            ("hidden", hidden, 8, 2 * base["hidden"]),
+            ("heads", heads, 1, 64),
+            ("mlp", mlp, 4, 2 * base["mlp"]),
+        ):
+            if value is not None and int(value) != now[key]:
+                if not low <= int(value) <= high:
+                    raise ValueError(f"{key} must be between {low} and {high}.")
+                op[key] = int(value)
+        width, count = op.get("hidden", now["hidden"]), op.get("heads", now["heads"])
+        if width % count:
+            raise ValueError(f"The width ({width}) must divide evenly by the number of heads ({count}).")
+        if words:
+            fresh = []
+            tok = copy.deepcopy(self.tokenizer)
+            for word in words:
+                if not word.strip() or len(word) > 40:
+                    raise ValueError("Each new word needs 1 to 40 characters.")
+                if word in tok.get_vocab() or not tok.add_tokens([word]):
+                    raise ValueError(f"'{word}' is already one of the model's words.")
+                fresh.append(word)
+            if len(self._words) + len(fresh) > 100:
+                raise ValueError("At most 100 words can be added.")
+            op["words"] = fresh
+            op["vocab"] = max(now["vocab"], len(tok))
+        if op == {"op": "resize"}:
+            raise ValueError("Nothing to change: give a size that differs from the current one, or a new word.")
+        self._clear_hooks()
+        try:
+            llm.resize(self.active_model, op)  # the model is only replaced if building it works
+        except Exception as exc:
+            self._install_hooks()
+            raise ValueError(f"This model family can't be rebuilt that way: {type(exc).__name__}: {exc}")
+        self.slices.append(op)
+        self.layer_names = self._discover_layers(self.active_model)
+        self.paired_next = self._infer_paired_layers_for(self.active_model)
+        self.soft_masks.clear()
+        self.dormancy_meta.clear()
+        self._reset_index_maps()
+        self._install_hooks()
+        args = ", ".join(f"{k}={v!r}" for k, v in (("context", context), ("hidden", hidden), ("heads", heads),
+                                                  ("mlp", mlp), ("words", words)) if v)
+        self.script_lines.append(f"session.resize_model({args})")
+        return {"sizes": llm.sizes(self.active_model)}
 
     def add_part(
         self, block: int, kind: str, part_id: Optional[str] = None,

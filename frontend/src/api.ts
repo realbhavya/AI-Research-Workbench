@@ -231,7 +231,7 @@ export const api = {
     ),
 
   getBlocks: (modelId: string) =>
-    req<{ blocks: BlockInfo[]; default_prompt: string; lora: BlockInfo["additions"][number] | null }>(`/models/${encodeURIComponent(modelId)}/blocks`),
+    req<{ blocks: BlockInfo[]; sizes: ModelSizes; words: string[]; default_prompt: string; lora: BlockInfo["additions"][number] | null }>(`/models/${encodeURIComponent(modelId)}/blocks`),
 
   setBlock: (modelId: string, payload: {
     block: number; head?: number; scale?: number; skip?: boolean; attention?: boolean; mlp?: boolean;
@@ -243,7 +243,7 @@ export const api = {
     }),
 
   /** Add a part, change its strength, remove it, or widen an MLP. */
-  editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen" | "layout", payload: object) =>
+  editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen" | "layout" | "resize", payload: object) =>
     req<{ impact_diff?: EvalDiffResponse; warning?: string }>(`/models/${encodeURIComponent(modelId)}/blocks/${action}`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -610,6 +610,14 @@ export const api = {
   getExportDownloadUrl: (modelId: string, exportName: string) =>
     `/api/models/${encodeURIComponent(modelId)}/exports/${encodeURIComponent(exportName)}/download`,
 };
+
+export interface ModelSizes {
+  context: number;
+  hidden: number;
+  heads: number;
+  mlp: number;
+  vocab: number;
+}
 
 export interface BlockInfo {
   index: number;

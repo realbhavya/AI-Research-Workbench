@@ -37,7 +37,7 @@ from app.engine.tracer import (
 )
 from app.schemas import (
     AddPartRequest,
-    BlockRequest, LayoutRequest,
+    BlockRequest, LayoutRequest, ResizeRequest,
     TeachRequest,
     FactRequest,
     PartRequest,
@@ -302,6 +302,11 @@ def _block_change(model_id: str, run_eval: bool, change):
 @app.post("/models/{model_id}/blocks/layout")
 def set_layout(model_id: str, req: LayoutRequest):
     return _block_change(model_id, req.run_eval, lambda s: s.set_layout(req.order))
+
+
+@app.post("/models/{model_id}/blocks/resize")
+def resize_model(model_id: str, req: ResizeRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.resize_model(**req.model_dump(exclude={"run_eval"})))
 
 
 @app.post("/models/{model_id}/blocks/add")

@@ -35,8 +35,9 @@ def train(
     data = []
     for text in examples:
         ids = session.tokenizer(text, return_tensors="pt")["input_ids"]
-        if ids.shape[1] < 2 or ids.shape[1] > MAX_EXAMPLE_TOKENS:
-            raise ValueError(f"Each example needs 2 to {MAX_EXAMPLE_TOKENS} tokens; '{text[:40]}' has {ids.shape[1]}.")
+        limit = min(MAX_EXAMPLE_TOKENS, llm.context_length(session.active_model))
+        if ids.shape[1] < 2 or ids.shape[1] > limit:
+            raise ValueError(f"Each example needs 2 to {limit} tokens; '{text[:40]}' has {ids.shape[1]}.")
         data.append(ids.to(session.device))
     if not 1 <= len(data) <= 50:
         raise ValueError("Give between 1 and 50 examples, one sentence each.")

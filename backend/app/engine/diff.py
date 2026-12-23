@@ -124,7 +124,9 @@ def _activation_cosine_diff(
             continue
         ba = base_acts[name]
         ea = edit_acts[name]
-        if ea.shape != ba.shape and ea.shape[:-1] == ba.shape[:-1]:
+        if ea.shape[:-1] != ba.shape[:-1]:
+            continue  # added words can split the same prompt differently
+        if ea.shape != ba.shape:
             idx_list = session.orig_out_map.get(name, [])
             if len(idx_list) == ea.shape[-1]:
                 keep = [k for k, o in enumerate(idx_list) if 0 <= o < ba.shape[-1]]
@@ -280,8 +282,8 @@ def run_eval_diff(
         tok = session.tokenizer
         text = prompt or session.meta["default_prompt"]
         cache_key = f"{text}::{max_new_tokens}::{seed}"
-        enc_cpu = tok(text, return_tensors="pt")
-        ids_cpu = enc_cpu["input_ids"]
+        # the original model only knows its own words
+        ids_cpu = session.base_tokenizer(text, return_tensors="pt")["input_ids"]
 
         if cache_key not in session._eval_base_cache:
             torch.manual_seed(seed)
@@ -307,7 +309,7 @@ def run_eval_diff(
             }
         bc = session._eval_base_cache[cache_key]
 
-        ids_dev = ids_cpu.to(dev)
+        ids_dev = tok(text, return_tensors="pt")["input_ids"].to(dev)
         torch.manual_seed(seed)
         edit_out, edit_acts = _capture_activations(
             session.active_model,
@@ -325,6 +327,8 @@ def run_eval_diff(
 
         bp = F.softmax(bc["logits"], dim=-1)
         ep = F.softmax(edit_out.logits[0, -1].detach().cpu().float(), dim=-1)
+        size = max(len(bp), len(ep))  # the vocabulary may have grown
+        bp, ep = F.pad(bp, (0, size - len(bp))), F.pad(ep, (0, size - len(ep)))
         kl = _kl_div(bp, ep)
         e_ppl = float(math.exp(min(float(edit_out.loss.item()), 20.0)))
         e_text = tok.decode(e_gen[0], skip_special_tokens=True)

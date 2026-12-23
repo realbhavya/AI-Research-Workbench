@@ -310,6 +310,15 @@ class LayoutRequest(BaseModel):
     run_eval: bool = False
 
 
+class ResizeRequest(BaseModel):
+    context: Optional[int] = None
+    hidden: Optional[int] = None
+    heads: Optional[int] = None
+    mlp: Optional[int] = None
+    words: Optional[List[str]] = Field(None, max_length=20)
+    run_eval: bool = False
+
+
 class PromptRequest(BaseModel):
     prompt: str = Field(..., max_length=4000)
     answer: str = Field("", max_length=200)

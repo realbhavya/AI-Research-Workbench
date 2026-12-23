@@ -104,6 +104,7 @@ ALLOWED_SCRIPT_METHODS = {
     "add_neurons",
     "set_block",
     "set_layout",
+    "resize_model",
     "add_part",
     "set_part_strength",
     "remove_part",
