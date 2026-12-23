@@ -97,7 +97,12 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      if (data?.detail) msg = String(data.detail);
+      // validation errors arrive as a list of {loc, msg}
+      if (Array.isArray(data?.detail))
+        msg = data.detail
+          .map((d: { loc?: (string | number)[]; msg?: string }) => `${(d.loc ?? []).filter((x) => x !== "body").join(" ")}: ${d.msg}`)
+          .join("; ");
+      else if (data?.detail) msg = String(data.detail);
     } catch {
       const txt = await res.text().catch(() => "");
       if (txt) msg = txt;

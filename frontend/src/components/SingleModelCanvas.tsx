@@ -265,6 +265,7 @@ const Playground: React.FC<{
   const run = async (input: string) => {
     try {
       const body = isText ? { prompt: input } : { values: numbers(input) };
+      if (body.values && !body.values.every(Number.isFinite)) throw new Error("Use numbers only, for example 0, 1.");
       onResult(await api.infer(modelId, { ...body, inject, probe }));
       ran.current = true;
     } catch (err) {

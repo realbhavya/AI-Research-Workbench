@@ -1124,8 +1124,15 @@ def compare_models(
     total_l2 = math.sqrt(total_l2_sq)
     summary = (
         f"Compared '{model_id_a}' ({sa.model_key}:{sa.current_branch}) vs '{model_id_b}' ({sb.model_key}:{sb.current_branch}): "
-        f"{len(shared)} shared layers, total weight L2 delta={total_l2:.4f}."
+        f"{len(shared)} shared layers, "
     )
+    comparable = sum(1 for d in layer_diffs if d["shape_match"])
+    if not comparable:
+        summary += "all with different shapes, so their weights can't be compared."
+    else:
+        summary += f"total weight L2 delta={total_l2:.4f}"
+        summary += f" over the {comparable} with matching shapes." if comparable < len(shared) else "."
+
     return {
         "model_a": {"model_id": model_id_a, "model_key": sa.model_key, "branch": sa.current_branch, "task": sa.meta["task"], "params": sum(p.numel() for p in sa.active_model.parameters())},
         "model_b": {"model_id": model_id_b, "model_key": sb.model_key, "branch": sb.current_branch, "task": sb.meta["task"], "params": sum(p.numel() for p in sb.active_model.parameters())},

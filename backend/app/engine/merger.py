@@ -107,7 +107,12 @@ def merge_models(
 
     compat = check_merge_compatibility({f"m{i}": m for i, m in enumerate(models)})
     if not compat["compatible"]:
-        raise ValueError(f"Models are not merge-compatible: {compat}")
+        keys = [str(k) for k in compat["mismatched_keys"]]
+        more = f" and {len(keys) - 3} more" if len(keys) > 3 else ""
+        raise ValueError(
+            "Models are not merge-compatible: merging needs the same architecture, but layer shapes differ "
+            f"({'; '.join(keys[:3])}{more}). Use Scan Strategies for ways to connect them."
+        )
 
     norm_w = _normalize_weights(weights, len(models))
     sds = [_state_dict_cpu(m) for m in models]

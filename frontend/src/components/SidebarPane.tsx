@@ -26,6 +26,18 @@ interface Props {
   onRestoreSnapshot: (name: string) => Promise<void>;
 }
 
+/** Lets a clickable row be reached with Tab and pressed with Enter or Space. */
+const press = (go: () => void) => ({
+  role: "button",
+  tabIndex: 0,
+  onClick: go,
+  onKeyDown: (e: React.KeyboardEvent) => {
+    if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault();
+    go();
+  },
+});
+
 export const SidebarPane: React.FC<Props> = ({
   models,
   activeModelId,
@@ -72,7 +84,7 @@ export const SidebarPane: React.FC<Props> = ({
               <div
                 key={m.model_id}
                 className={`item-row ${activeModelId === m.model_id ? "selected" : ""}`}
-                onClick={() => onSelectModel(m.model_id)}
+                {...press(() => onSelectModel(m.model_id))}
               >
                 <div style={{ minWidth: 0 }}>
                   <div className="row" style={{ gap: 6 }}><span className="palette-accent-dot" /><span className="mono" style={{ fontWeight: 600 }}>{m.model_id}</span></div>
@@ -99,7 +111,7 @@ export const SidebarPane: React.FC<Props> = ({
                   <div
                     key={b.name}
                     className={`item-row ${b.name === activeBranch ? "selected" : ""}`}
-                    onClick={() => onCheckoutBranch(b.name)}
+                    {...press(() => onCheckoutBranch(b.name))}
                     title={b.message || b.name}
                   >
                     <div style={{ minWidth: 0 }}>

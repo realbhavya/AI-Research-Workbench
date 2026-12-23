@@ -494,6 +494,8 @@ def run_graph(graph_id: str, req: GraphRunRequest):
         )
     except (KeyError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:  # torch: wrong input size or type
+        raise HTTPException(status_code=400, detail=f"Graph run failed, check the input sizes: {exc}")
 
 
 @app.post("/graphs/{graph_id}/eval")

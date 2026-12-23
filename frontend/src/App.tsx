@@ -301,6 +301,9 @@ export default function App() {
   const [graphScript, setGraphScript] = useState("");
   const [cascadeDiff, setCascadeDiff] = useState<GraphCascadeEvalResponse | null>(null);
 
+  // An eval result belongs to the model it ran on.
+  useEffect(() => setEvalDiff(null), [activeModelId]);
+
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
     window.setTimeout(() => {
@@ -647,6 +650,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
       if (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      if (document.querySelector('[role="dialog"]')) return; // shortcuts don't act behind a dialog
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
         live.current.undo();
@@ -1131,7 +1135,8 @@ export default function App() {
       />
 
       {toast && (
-        <div className={`toast ${toast.isError ? "error" : "ok"}`}>
+        <div className={`toast ${toast.isError ? "error" : "ok"}`} role="status" title="Click to dismiss"
+          onClick={() => setToast(null)}>
           {toast.msg}
         </div>
       )}

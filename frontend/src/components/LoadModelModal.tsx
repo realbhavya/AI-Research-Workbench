@@ -51,6 +51,13 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
     api.catalog().then((r) => setCatalog(r.models)).catch(() => {});
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const submit = async (e: React.FormEvent) => {
@@ -77,7 +84,8 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <form className="modal-box" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+      <form className="modal-box" role="dialog" aria-modal="true" aria-label="Load a model"
+        onClick={(e) => e.stopPropagation()} onSubmit={submit}>
         <div className="row" style={{ justifyContent: "space-between" }}>
           <strong>Load Local / Open-Weight Model</strong>
           <button type="button" className="btn btn-sm" onClick={onClose}>Close</button>
@@ -87,6 +95,7 @@ export const LoadModelModal: React.FC<Props> = ({ open, onClose, onLoaded, notif
           <label className="field-label">Source Type</label>
           <select
             className="select"
+            autoFocus
             value={sourceType}
             onChange={(e) => {
               const next = e.target.value as SourceType;

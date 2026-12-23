@@ -69,8 +69,9 @@ export const InspectorPane: React.FC<Props> = ({
 
   useEffect(() => {
     if (layers.length >= 2) {
-      if (!skipSrc) setSkipSrc(layers[0].id);
-      if (!skipDst) setSkipDst(layers[1].id);
+      // another model has other layer names
+      if (!layers.some((l) => l.id === skipSrc)) setSkipSrc(layers[0].id);
+      if (!layers.some((l) => l.id === skipDst)) setSkipDst(layers[1].id);
     }
   }, [layers, skipSrc, skipDst]);
 
@@ -233,7 +234,8 @@ export const InspectorPane: React.FC<Props> = ({
               )}
               <button
                 className={`btn btn-sm ${dormMode === "physical_slice" ? "btn-danger" : "btn-primary"}`}
-                disabled={!selectedLayer}
+                disabled={!selectedLayer || !selector.trim()}
+                title={selector.trim() ? undefined : "Type which neurons first, e.g. 0, 2"}
                 onClick={() =>
                   selectedLayer &&
                   onApplyDormancy(

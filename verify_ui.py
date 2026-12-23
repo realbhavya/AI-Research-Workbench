@@ -1,0 +1,138 @@
+"""Browser checks for the UI. Needs both servers running; use a throwaway WB_WORKSPACE for the backend.
+    python .claude/skills/webapp-testing/scripts/with_server.py ... or, with servers up:
+    .claude/webapp-venv/Scripts/python.exe verify_ui.py
+"""
+import json
+import re
+import sys
+import urllib.request
+
+from playwright.sync_api import sync_playwright
+
+failed = []
+errors = []
+
+
+def api(path, body):
+    req = urllib.request.Request("http://127.0.0.1:8000" + path, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+
+
+def check(name, ok, seen=""):
+    print(("ok    " if ok else "FAIL  ") + name + ("" if ok else f"  (saw: {seen!r})"))
+    if not ok:
+        failed.append(name)
+
+
+def toast():
+    page.wait_for_timeout(900)
+    return " ".join(page.locator(".toast").all_inner_texts())
+
+
+def side(name):
+    page.locator("aside").get_by_text(name, exact=True).first.click()
+    page.wait_for_timeout(800)
+
+
+def tab(name):
+    page.locator("header button", has_text=name).first.click()
+    page.wait_for_timeout(600)
+
+
+def current_tab():
+    return page.locator("header .seg-btn.active, header [class*=mode] button.active, header nav button.active").first.inner_text().strip()
+
+
+api("/models/load", {"model_key": "xor_mlp", "model_id": "xor", "device": "cpu"})
+api("/models/load", {"model_key": "mod_add_mlp", "model_id": "modadd", "device": "cpu"})
+with sync_playwright() as p:
+    page = p.chromium.launch().new_page(viewport={"width": 1440, "height": 900})
+    page.set_default_timeout(6000)
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script("localStorage.setItem('wb_tutorial_completed_v1','true')")
+    page.goto("http://localhost:5173")
+    page.wait_for_load_state("networkidle")
+    side("xor")
+
+    for bad in ("a, b", "1e999, 0"):
+        page.locator(".playground-input").fill(bad)
+        page.locator(".playground-input").press("Enter")
+        msg = toast()
+        check(f"input {bad!r} gets a readable message", "number" in msg.lower() and "[object" not in msg, msg)
+    page.wait_for_timeout(4500)
+
+    selector = page.locator("input[value='0, 2']").first.element_handle()
+    selector.fill("")
+    check("apply is disabled with no neurons chosen", not page.get_by_role("button", name=re.compile("^Apply ")).is_enabled())
+    selector.fill("0, 2")
+
+    page.get_by_role("button", name="Quick Eval", exact=True).click()
+    page.wait_for_timeout(1500)
+    badge = page.locator(".dock-bar .badge", has_text="Updated")
+    check("eval shows for the model it ran on", badge.count() == 1)
+    side("modadd")
+    check("another model does not show that eval", badge.count() == 0)
+
+    tab("Tracer")
+    page.get_by_role("button", name=re.compile("Compare & Report")).click()
+    page.locator(".center-stage select, main select").last.select_option("xor")
+    page.get_by_role("button", name="Compare", exact=True).click()
+    msg = toast()
+    check("unrelated models are not reported as identical", "delta=0.0000" not in msg and "different shapes" in msg, msg)
+
+    tab("Bridge")
+    page.get_by_role("button", name=re.compile("Merge Models")).click()
+    page.wait_for_timeout(1500)
+    body = page.locator(".center-stage, main").first.inner_text()
+    check("failed merge explains itself", "layer shapes differ" in body and "mismatched_keys" not in body,
+          body[body.find("merge-compatible") - 30:][:160])
+
+    opener = page.locator("header").get_by_role("button", name=re.compile("Load"))
+    opener.click()
+    page.wait_for_timeout(400)
+    dialog = page.get_by_role("dialog")
+    check("load window is a dialog that takes focus",
+          dialog.count() == 1 and page.evaluate("!!document.activeElement.closest('[role=dialog]')"))
+    page.locator(".modal-box strong").click()
+    page.evaluate("document.activeElement.blur()")
+    before = page.locator(".workflow-crumb").inner_text()
+    page.keyboard.press("1")
+    page.wait_for_timeout(300)
+    check("number keys do not switch tabs behind the dialog", page.locator(".workflow-crumb").inner_text() == before,
+          page.locator(".workflow-crumb").inner_text())
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+    check("Escape closes the load window", page.locator(".modal-box").count() == 0)
+
+    tab("Model")
+    row = page.locator("aside .item-row", has_text="xor_mlp").first
+    row.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(900)
+    check("a model can be chosen with the keyboard", "selected" in (row.get_attribute("class") or ""))
+
+    page.get_by_role("button", name="Scan Layer (No Mutation)").click()
+    page.wait_for_timeout(600)
+    page.locator(".toast").click(timeout=2000)
+    page.wait_for_timeout(300)
+    check("a message can be clicked away", page.locator(".toast").count() == 0)
+    api("/models/load", {"model_key": "xor_mlp", "model_id": "other", "device": "cpu"})
+    tab("Graph")
+    page.get_by_role("button", name="Load 3-Model Demo").click()
+    page.wait_for_timeout(3000)
+    page.locator("input[value*='in1']").first.fill('{"in1": [1]}')
+    page.get_by_role("button", name="Run Graph").click()
+    msg = toast()
+    check("wrong-size graph input is explained", "input sizes" in msg, msg)
+
+    page.set_viewport_size({"width": 600, "height": 800})
+    page.locator("body").press("2")
+    page.wait_for_timeout(700)
+    right = page.get_by_role("button", name=re.compile("Compare & Report")).bounding_box()
+    check("tracer sub-tabs fit a 600px window", right["x"] + right["width"] <= 600, right)
+    check("no page errors", not errors, errors[:3])
+
+print("ALL UI CHECKS PASSED" if not failed else f"{len(failed)} UI CHECK(S) FAILED")
+sys.exit(1 if failed else 0)

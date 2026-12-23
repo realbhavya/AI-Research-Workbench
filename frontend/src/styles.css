@@ -321,6 +321,8 @@ button, input, select, textarea {
 
 .seg-group {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -1714,3 +1716,6 @@ aside.pane {
   display: flex; flex-direction: column; align-items: center; gap: 4px; white-space: nowrap;
 }
 .neuron-panel { bottom: auto; max-height: calc(100% - 16px); width: 260px; }
+
+.toast { cursor: pointer; }
+.item-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
