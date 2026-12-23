@@ -20,6 +20,7 @@ from app.engine.architect import (
     undo_last_change,
     undoable,
 )
+from app.engine import llm
 from app.engine.diff import run_eval_diff
 from app.engine.graph import GraphEdge, GraphNode, ModelGraph, MultiModelExecutor
 from app.engine.runtime import SessionRegistry
@@ -35,6 +36,8 @@ from app.engine.tracer import (
     run_trace,
 )
 from app.schemas import (
+    BlockRequest,
+    PromptRequest,
     AddSkipConnectionRequest,
     CheckoutBranchRequest,
     CommitBranchRequest,
@@ -261,6 +264,44 @@ def edit_edge(model_id: str, req: EdgeSurgeryRequest):
             result["impact_diff"] = run_eval_diff(session)
         return result
     except (KeyError, IndexError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/models/{model_id}/blocks")
+def get_blocks(model_id: str):
+    try:
+        return llm.describe(registry.get(model_id))
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/blocks/set")
+def set_block(model_id: str, req: BlockRequest):
+    try:
+        session = registry.get(model_id)
+        with undoable(session):
+            result = session.set_block(req.block, head=req.head, scale=req.scale, skip=req.skip)
+        if req.run_eval:
+            result["impact_diff"] = run_eval_diff(session)
+        _notify_sync({"event": "blocks_updated", "model_id": model_id})
+        return result
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/blocks/scan")
+def scan_blocks(model_id: str, req: PromptRequest):
+    try:
+        return llm.scan(registry.get(model_id), req.prompt, req.answer)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/blocks/generate")
+def generate_blocks(model_id: str, req: PromptRequest):
+    try:
+        return llm.compare(registry.get(model_id), req.prompt, req.max_new_tokens)
+    except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 

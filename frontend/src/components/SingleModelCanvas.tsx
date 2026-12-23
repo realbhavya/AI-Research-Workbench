@@ -12,6 +12,7 @@ import ReactFlow, {
   type OnConnectStartParams,
 } from "reactflow";
 import { api, type InferResponse, type Injection, type NeuronRef } from "../api";
+import { BlocksView } from "./BlocksView";
 import { NeuronView } from "./NeuronView";
 import { LayerPictures, PixelGrid } from "./Pictures";
 import { useInteractiveGraph } from "./flowHooks";
@@ -451,7 +452,9 @@ export const SingleModelCanvas: React.FC<Props> = ({
   notify,
 }) => {
   const [infer, setInfer] = useState<InferResponse | null>(null);
-  const [view, setView] = useState<"layers" | "neurons">("layers");
+  const [picked, setView] = useState<"blocks" | "layers" | "neurons" | null>(null);
+  const isLM = zoom0?.task === "causal_lm";
+  const view = picked === "blocks" && !isLM ? "layers" : picked ?? (isLM ? "blocks" : "layers");
   const [inject, setInject] = useState<Injection[]>([]);
   const [probe, setProbe] = useState<NeuronRef[]>([]);
   useEffect(() => {
@@ -656,6 +659,9 @@ export const SingleModelCanvas: React.FC<Props> = ({
         <div className="row">
           {zoom === 0 && (
             <div className="seg-group">
+              {isLM && (
+                <button className={`seg-btn ${view === "blocks" ? "active" : ""}`} onClick={() => setView("blocks")}>Blocks</button>
+              )}
               <button className={`seg-btn ${view === "layers" ? "active" : ""}`} onClick={() => setView("layers")}>Layers</button>
               <button className={`seg-btn ${view === "neurons" ? "active" : ""}`} onClick={() => setView("neurons")}>Neurons</button>
             </div>
@@ -677,9 +683,11 @@ export const SingleModelCanvas: React.FC<Props> = ({
       <div className="canvas-body">
         {zoom === 0 && zoom0 && zoom0.model_id === modelId && (
           <div className="graph-pane">
-            <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} inject={inject} probe={probe} notify={notify} />
+            {view !== "blocks" && <Playground key={modelId} modelId={modelId} zoom0={zoom0} result={infer} onResult={setInfer} inject={inject} probe={probe} notify={notify} />}
             <div className="graph-area">
-              {view === "neurons" ? (
+              {view === "blocks" ? (
+              <BlocksView key={modelId} modelId={modelId} version={zoom0} change={change} notify={notify} />
+              ) : view === "neurons" ? (
               <NeuronView
                 key={modelId}
                 modelId={modelId}

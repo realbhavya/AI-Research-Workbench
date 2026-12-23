@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from app.engine import kinds
+from app.engine import llm
 from app.engine.links import DEFAULT_LINK, add_inserted, grow_layers, link_hook, order_layers, pass_through
 from app.engine.store import WorkspaceStore, validate_name
 from app.models.toy import TOY_KEYS, build_toy_model
@@ -293,6 +294,7 @@ class ModelSession:
         self.tokenizer: Any = None
         self.links: Dict[str, Dict[str, Any]] = {}      # layer -> how its incoming arrow is applied
         self.inserts: List[Dict[str, Any]] = []         # layers added on an arrow
+        self.blocks: Dict[str, Dict[str, Any]] = {}     # Transformer heads and blocks, see llm.py
         self.base_model, self.meta = self._load_base_model()
         self.base_model = self.base_model.to("cpu").eval()
         self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
@@ -509,6 +511,8 @@ class ModelSession:
                 return (self.active_model.get_submodule(_name)(inp[0]),) + inp[1:]
 
             self._hooks.append(get_module(self.active_model, ins["before"]).register_forward_pre_hook(_feed))
+
+        self._hooks.extend(llm.install(self.active_model, self.blocks))
 
         for name in self.layer_names:
             mask = self.soft_masks.get(name)
@@ -859,6 +863,36 @@ class ModelSession:
         args = ", ".join(f"{k}={v!r}" for k, v in link.items())
         self.script_lines.append(f"session.set_link({layer!r}, {args})")
         return {"layer": layer, "link": link}
+
+    def set_block(
+        self, block: int, head: Optional[int] = None, scale: Optional[float] = None, skip: Optional[bool] = None
+    ) -> Dict[str, Any]:
+        """Scales one attention head (0 switches it off), or skips a whole block."""
+        blocks = llm.find_blocks(self.active_model)
+        if not 0 <= block < len(blocks):
+            raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
+        edit = self.blocks.get(str(block), {})
+        heads = dict(edit.get("heads", {}))
+        skipped = edit.get("skip", False) if skip is None else bool(skip)
+        if head is not None or scale is not None:
+            if head is None or scale is None:
+                raise ValueError("Give both a head and a scale.")
+            if not 0 <= head < blocks[block].heads:
+                raise ValueError(f"Heads are numbered 0 to {blocks[block].heads - 1}.")
+            if not -5.0 <= float(scale) <= 5.0:
+                raise ValueError("scale must be between -5 and 5.")
+            if float(scale) == 1.0:
+                heads.pop(str(head), None)
+            else:
+                heads[str(head)] = float(scale)
+        if heads or skipped:
+            self.blocks[str(block)] = {"heads": heads, "skip": skipped}
+        else:
+            self.blocks.pop(str(block), None)
+        self._install_hooks()
+        args = f"head={head!r}, scale={scale!r}" if head is not None else f"skip={skipped!r}"
+        self.script_lines.append(f"session.set_block({block}, {args})")
+        return {"block": block, "edit": self.blocks.get(str(block))}
 
     def insert_layer(self, before: str, name: Optional[str] = None) -> Dict[str, Any]:
         """Adds a pass-through layer on the arrow into `before`; outputs stay the same."""
@@ -1303,6 +1337,7 @@ class ModelSession:
             "slices": self.slices,
             "links": self.links,
             "inserts": self.inserts,
+            "blocks": self.blocks,
             "extra_connections": self.extra_connections,
             "dormancy_meta": self.dormancy_meta,
             "edge_soft_mutes": self.edge_soft_mutes,
@@ -1358,6 +1393,7 @@ class ModelSession:
         self.arch_source = arch_src
         self.inserts = copy.deepcopy(meta.get("inserts", []))
         self.links = copy.deepcopy(meta.get("links", {}))
+        self.blocks = copy.deepcopy(meta.get("blocks", {}))
         add_inserted(rebuilt, self.inserts)
         self.layer_names = self._discover_layers(rebuilt)
         self.paired_next = self._infer_paired_layers_for(rebuilt)

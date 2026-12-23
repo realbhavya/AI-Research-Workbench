@@ -1594,7 +1594,7 @@ aside.pane {
 /* ---------------- Graph pane, playground, loading ---------------- */
 
 .graph-pane { display: flex; flex-direction: column; height: 100%; }
-.graph-area { flex: 1; min-height: 0; }
+.graph-area { flex: 1; min-height: 0; position: relative; }
 .playground {
   display: flex;
   flex-wrap: wrap;
@@ -1726,3 +1726,16 @@ aside.pane {
 .pixel-grid { display: grid; gap: 1px; width: 104px; padding: 2px; background: var(--border-strong); }
 .pixel-grid button { aspect-ratio: 1; border: none; padding: 0; background: var(--bg-input); cursor: pointer; }
 .pixel-grid button.on { background: var(--text); }
+
+/* Transformer heads and blocks */
+.blocks-view { position: absolute; inset: 0; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.blocks-view > * { flex: none; }
+.blocks-prompt { flex: 1; min-width: 180px; }
+.blocks-text { display: flex; flex-direction: column; gap: 4px; white-space: pre-wrap; }
+.block-row { display: flex; align-items: center; gap: 8px; }
+.block-row.skipped .head { opacity: 0.35; }
+.block-name { width: 70px; flex: none; }
+.head { min-width: 30px; height: 26px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--bg-card); color: var(--text); font: 11px monospace; cursor: pointer; }
+.head:hover { border-color: var(--accent); }
+.head.changed { border: 2px solid var(--red); }
+.item-row > * { min-width: 0; overflow-wrap: anywhere; }

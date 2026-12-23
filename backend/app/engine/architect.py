@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from app.engine import llm
 from app.engine.runtime import (
     ModelSession,
     get_canonical_weight,
@@ -878,6 +879,7 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
         "slices": copy.deepcopy(session.slices),
         "links": copy.deepcopy(session.links),
         "inserts": copy.deepcopy(session.inserts),
+        "blocks": copy.deepcopy(session.blocks),
         "steering_vectors": {
             k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
             for k, v in session.steering_vectors.items()
@@ -904,6 +906,7 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.slices = copy.deepcopy(snap["slices"])
     session.links = copy.deepcopy(snap["links"])
     session.inserts = copy.deepcopy(snap["inserts"])
+    session.blocks = copy.deepcopy(snap["blocks"])
     session.steering_vectors = {
         k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
         for k, v in snap["steering_vectors"].items()
@@ -1076,6 +1079,7 @@ def revert_architecture(session: ModelSession, to_base: bool = False) -> Dict[st
         session._clear_hooks()
         session.inserts.clear()
         session.links.clear()
+        session.blocks.clear()
         session.active_model = copy.deepcopy(session.base_model).to(session.device).eval()
         session.layer_names = session._discover_layers(session.active_model)
         session.paired_next = session._infer_paired_layers()
@@ -1383,6 +1387,7 @@ def export_standalone_package(
         "extra_connections": copy.deepcopy(session.extra_connections),
         "links": copy.deepcopy(session.links),
         "inserts": copy.deepcopy(session.inserts),
+        "blocks": llm.export_spec(session.active_model, session.blocks),
         "total_params": sum(p.numel() for p in session.active_model.parameters()),
     }
     (pkg_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
@@ -1504,6 +1509,25 @@ def export_standalone_package(
         'involved = set(cfg.get("soft_masks", {})) | set(cfg.get("steering_vectors", {}))',
         'involved |= {c[k] for c in conns for k in ("source_layer", "target_layer")}',
         "modules = dict(model.named_modules())",
+        "",
+        "def scale_heads(width, scales):",
+        "    def hook(_m, inp):",
+        "        x = inp[0].clone()",
+        "        for head, scale in scales.items():",
+        "            x[..., int(head) * width:(int(head) + 1) * width] *= scale",
+        "        return (x,) + inp[1:]",
+        "    return hook",
+        "",
+        "def skip_block(_m, args, kwargs, out):",
+        "    hidden = args[0] if args else kwargs['hidden_states']",
+        "    return (hidden,) + out[1:] if isinstance(out, tuple) else hidden",
+        "",
+        "# Attention heads switched off or scaled, and skipped blocks.",
+        'for spec in cfg.get("blocks", []):',
+        '    if spec["heads"]:',
+        '        modules[spec["proj"]].register_forward_pre_hook(scale_heads(spec["width"], spec["heads"]))',
+        '    if spec["skip"]:',
+        '        modules[spec["block"]].register_forward_hook(skip_block, with_kwargs=True)',
         "# Same order as the workbench: arrow controls, then added layers, then skips and mutes.",
         'for layer, link in cfg.get("links", {}).items():',
         "    modules[layer].register_forward_hook(link_hook(link))",

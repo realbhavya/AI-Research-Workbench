@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -48,6 +49,18 @@ def tab(name):
 def current_tab():
     return page.locator("header .seg-btn.active, header [class*=mode] button.active, header nav button.active").first.inner_text().strip()
 
+
+TINY_GPT2 = """
+import sys
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+words = ["<eos>", "<unk>", "The", "capital", "of", "France", "is", "Paris"]
+tk = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+tk.pre_tokenizer = pre_tokenizers.Whitespace()
+PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(sys.argv[1])
+GPT2LMHeadModel(GPT2Config(vocab_size=32, n_embd=16, n_layer=2, n_head=2, n_positions=64, eos_token_id=0,
+                           bos_token_id=0)).save_pretrained(sys.argv[1])
+"""
 
 api("/models/load", {"model_key": "xor_mlp", "model_id": "xor", "device": "cpu"})
 api("/models/load", {"model_key": "mod_add_mlp", "model_id": "modadd", "device": "cpu"})
@@ -157,6 +170,32 @@ with sync_playwright() as p:
     page.wait_for_timeout(1500)
     check("a recurrent model shows units over time", page.locator(".react-flow .grid-pic").count() >= 1)
     page.screenshot(path=str(SHOTS / "lstm.png"))
+
+    tiny = tempfile.mkdtemp(prefix="wb_tinygpt2_")
+    root = pathlib.Path(__file__).resolve().parent
+    subprocess.run([str(root / "backend/.venv/Scripts/python.exe"), "-c", TINY_GPT2, tiny], check=True, capture_output=True)
+    api("/models/load", {"model_key": tiny, "model_id": "gpt", "device": "cpu", "source_type": "huggingface",
+                         "local_files_only": True})
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    tab("Model")
+    side("gpt")
+    page.wait_for_timeout(1500)
+    heads = page.locator(".head")
+    check("a text model opens on its heads and blocks", heads.count() == 4, heads.count())
+    heads.nth(1).click()
+    page.wait_for_timeout(1500)
+    check("clicking a head switches it off", heads.nth(1).get_attribute("aria-pressed") == "true")
+    page.get_by_role("button", name="Importance scan").click()
+    page.wait_for_timeout(2000)
+    check("the scan reports what it looked for", page.get_by_text("Scanned for").count() == 1)
+    page.get_by_role("button", name="Compare text").click()
+    page.wait_for_timeout(2500)
+    check("original and edited text are shown side by side", page.locator(".blocks-text").count() == 1)
+    page.screenshot(path=str(SHOTS / "blocks.png"))
+    page.get_by_role("button", name="Undo").click()
+    page.wait_for_timeout(1500)
+    check("undo restores the head", heads.nth(1).get_attribute("aria-pressed") == "false")
 
     page.set_viewport_size({"width": 600, "height": 800})
     page.evaluate("document.activeElement.blur()")

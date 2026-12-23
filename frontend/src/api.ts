@@ -230,6 +230,27 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
+  getBlocks: (modelId: string) =>
+    req<{ blocks: BlockInfo[]; default_prompt: string }>(`/models/${encodeURIComponent(modelId)}/blocks`),
+
+  setBlock: (modelId: string, payload: { block: number; head?: number; scale?: number; skip?: boolean }) =>
+    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/set`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  scanBlocks: (modelId: string, prompt: string, answer: string) =>
+    req<BlocksScan>(`/models/${encodeURIComponent(modelId)}/blocks/scan`, {
+      method: "POST",
+      body: JSON.stringify({ prompt, answer }),
+    }),
+
+  generateBlocks: (modelId: string, prompt: string) =>
+    req<BlocksCompare>(`/models/${encodeURIComponent(modelId)}/blocks/generate`, {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    }),
+
   applyDormancy: (
     modelId: string,
     payload: {
@@ -566,3 +587,24 @@ export const api = {
   getExportDownloadUrl: (modelId: string, exportName: string) =>
     `/api/models/${encodeURIComponent(modelId)}/exports/${encodeURIComponent(exportName)}/download`,
 };
+
+export interface BlockInfo {
+  index: number;
+  name: string;
+  heads: number;
+  scales: number[];
+  skipped: boolean;
+}
+
+export interface BlocksScan {
+  token: string;
+  prob: number;
+  heads: number[][];
+  blocks: number[];
+}
+
+export interface BlocksCompare {
+  before: string;
+  after: string;
+  next: { token: string; before: number; after: number }[];
+}

@@ -443,5 +443,74 @@ for key, layer, unit in (("cnn_shapes", "conv2", 5), ("lstm_recall", "lstm", 3),
 m = load("flip", "cnn_shapes")
 m.active_model.conv1.weight.data.neg_()
 assert post("/models/flip/eval")["weight_diagnostics"]["total_l2_delta"] > 0
+# -------- attention heads and blocks (tiny GPT-2 and tiny Llama) --------
+from transformers import LlamaConfig, LlamaForCausalLM
+
+llama = os.path.join(TMP, "tinyllama")
+PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(llama)
+LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                             num_attention_heads=2, num_key_value_heads=1, eos_token_id=0, bos_token_id=0)).save_pretrained(llama)
+for mid, folder in (("bg", d), ("bl", llama)):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    clean = logits()
+    info = c.get(f"/models/{mid}/blocks").json()
+    assert [b["heads"] for b in info["blocks"]] == [2, 2], info
+
+    post(f"/models/{mid}/blocks/set", block=0, head=1, scale=0.0)
+    off = logits()
+    assert not torch.allclose(off, clean), "switching a head off must change the output"
+    # the same thing done by hand: zero that head's columns in the output projection
+    from app.engine import llm
+    proj = llm.find_blocks(s.base_model)[0].proj
+    weight = proj.weight.detach().clone()
+    with torch.no_grad():
+        if proj.__class__.__name__ == "Conv1D":
+            proj.weight[8:16] = 0
+        else:
+            proj.weight[:, 8:16] = 0
+        by_hand = s.base_model(ids).logits
+        proj.weight.copy_(weight)
+    assert torch.allclose(off, by_hand, atol=1e-6), "only that head's contribution may be removed"
+
+    post(f"/models/{mid}/blocks/set", block=1, skip=True)
+    both = logits()
+    assert not torch.allclose(both, off)
+    post(f"/models/{mid}/branches/commit", name="cut")
+    post(f"/models/{mid}/blocks/set", block=1, skip=False)
+    post(f"/models/{mid}/blocks/set", block=0, head=1, scale=1.0)
+    assert torch.equal(logits(), clean) and s.blocks == {}
+    post(f"/models/{mid}/branches/checkout", name="cut")
+    assert torch.allclose(logits(), both), "branch reload"
+    post(f"/models/{mid}/blocks/set", block=1, skip=False)
+    post(f"/models/{mid}/undo")
+    assert torch.allclose(logits(), both), "undo"
+
+    path = Path(post(f"/models/{mid}/export", export_name=f"blocks_{mid}")["path"])
+    q = subprocess.run([sys.executable, "infer.py"], cwd=path, capture_output=True, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+    assert q.returncode == 0, q.stderr[-800:]
+    want = s.tokenizer.decode(s.active_model.generate(ids, max_new_tokens=12, do_sample=False, pad_token_id=s.tokenizer.pad_token_id)[0], skip_special_tokens=True)
+    with torch.no_grad():
+        ids2 = s.tokenizer(s.meta["default_prompt"], return_tensors="pt")["input_ids"]
+    assert f"Output: {want}" in q.stdout, (want, q.stdout)
+
+    now = logits()
+    seen = post(f"/models/{mid}/blocks/scan", prompt="The capital of France is")
+    assert len(seen["heads"]) == 2 and len(seen["heads"][0]) == 2 and len(seen["blocks"]) == 2
+    assert abs(seen["heads"][0][1]) < 1e-6, "an already switched-off head has no effect"
+    assert torch.equal(logits(), now), "a scan must change nothing"
+    said = post(f"/models/{mid}/blocks/generate", prompt="Hello world", max_new_tokens=5)
+    assert {"before", "after", "next"} <= set(said) and torch.equal(logits(), now)
+    for bad in ({"block": 9, "skip": True}, {"block": 0, "head": 7, "scale": 0.0}, {"block": 0, "head": 0}):
+        post(f"/models/{mid}/blocks/set", status=400, **bad)
+
+load("nb")
+assert "Transformer" in c.get("/models/nb/blocks").text
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")
