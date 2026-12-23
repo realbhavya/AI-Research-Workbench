@@ -122,6 +122,11 @@ def resize(model: nn.Module, op: Dict[str, Any]) -> None:
         if name in state:
             fits = tuple(slice(0, min(a, b)) for a, b in zip(value.shape, state[name].shape))
             state[name][fits] = value[fits].to(state[name])
+            # A new word starts as the average word. Left random, it can outscore every real
+            # one (GPT-2 then says nothing else).
+            words = model.config.vocab_size
+            if value.ndim == 2 and value.shape[0] == words < state[name].shape[0] and value.shape[1] == state[name].shape[1]:
+                state[name][words:] = value.float().mean(0).to(state[name])
     new.load_state_dict(state)
     new.generation_config = getattr(model, "generation_config", None)
     new.to(old.device, old.dtype).train(model.training)

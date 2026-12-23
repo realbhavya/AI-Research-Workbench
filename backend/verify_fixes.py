@@ -907,6 +907,14 @@ for mid, folder in (("zg", three["three_gpt2"]), ("zl", three["three_llama"])):
     post(f"/models/{mid}/blocks/widen", block=0, count=2)
     post(f"/models/{mid}/blocks/resize", status=400, context=96)
 
+    # words beyond the model's spare rows start as the average word
+    t = load(mid + "w", key=folder, source_type="huggingface", local_files_only=True)
+    old = t.active_model.get_input_embeddings().weight.detach().clone()
+    for batch in range(2):
+        post(f"/models/{mid}w/blocks/resize", words=[f"w{batch}_{i}" for i in range(20)])
+    new = t.active_model.get_input_embeddings().weight
+    assert len(new) > len(old) and torch.allclose(new[len(old):], old.mean(0).expand(len(new) - len(old), -1), atol=1e-3)
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

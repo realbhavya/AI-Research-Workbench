@@ -122,8 +122,8 @@ export const BlocksView: React.FC<{
       let done = 0;
       let start = 0;
       try {
-        while (done < 100 && !stop.current) {
-          const r = await api.teach(modelId, examples, 10, "imitate", done > 0, id);
+        while (done < 2000 && !stop.current) {
+          const r = await api.teach(modelId, examples, 100, "imitate", done > 0, id);
           if (!done) start = r.loss_before;
           done += r.steps;
           setCopying((c) => ({ ...c, [id]: `error ${percent(start)} → ${percent(r.loss_after)} after ${done} steps` }));
