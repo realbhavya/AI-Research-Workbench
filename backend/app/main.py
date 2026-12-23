@@ -306,7 +306,7 @@ def set_layout(model_id: str, req: LayoutRequest):
 
 @app.post("/models/{model_id}/blocks/add")
 def add_part(model_id: str, req: AddPartRequest):
-    return _block_change(model_id, req.run_eval, lambda s: s.add_part(req.block, req.type))
+    return _block_change(model_id, req.run_eval, lambda s: s.add_part(req.block, req.type, target=req.target, using=req.using, code=req.code))
 
 
 @app.post("/models/{model_id}/blocks/strength")
@@ -332,7 +332,7 @@ def change_fact(model_id: str, req: FactRequest):
 @app.post("/models/{model_id}/blocks/teach")
 def teach_model(model_id: str, req: TeachRequest):
     def run(s):
-        return s.teach(req.examples, req.steps, req.target, req.resume)
+        return s.teach(req.examples, req.steps, req.target, req.resume, req.part)
 
     if not req.resume:
         return _block_change(model_id, False, run)

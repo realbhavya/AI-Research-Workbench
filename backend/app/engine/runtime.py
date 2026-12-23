@@ -254,6 +254,30 @@ def _apply_physical_slice_pair(
     set_module(model, next_layer, new_nmod)
 
 
+def _try_part(part: nn.Module, width: int) -> Optional[str]:
+    """Runs a part written by the user before it goes into the model. Returns a warning if a
+    word's output depends on words that come after it."""
+    ref = next(part.parameters(), torch.zeros(1))
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(0)
+        for length in (1, 6):
+            x = torch.randn(1, length, width).to(ref.device, ref.dtype)
+            try:
+                out = part(x)
+            except Exception as exc:
+                raise ValueError(f"Your part failed on a test input: {type(exc).__name__}: {exc}")
+            if not isinstance(out, torch.Tensor) or out.shape != x.shape:
+                got = list(out.shape) if isinstance(out, torch.Tensor) else type(out).__name__
+                raise ValueError(f"forward must return the same shape it gets, {list(x.shape)}; it returned {got}.")
+            if not torch.isfinite(out).all():
+                raise ValueError("Your part produced NaN or infinite values.")
+        later = x.clone()
+        later[:, -1] += 1.0
+        if not torch.allclose(part(later)[:, :-1], out[:, :-1], atol=1e-5):
+            return "It lets a word see words that come after it, which a language model normally never does."
+    return None
+
+
 def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
     if op.get("op") == "widen":
         widen(model, op["grow_out"], op["grow_in"], op["count"])
@@ -1007,8 +1031,12 @@ class ModelSession:
         self.script_lines.append(f"session.set_layout({order})")
         return {"blocks": len(order)}
 
-    def add_part(self, block: int, kind: str, part_id: Optional[str] = None) -> Dict[str, Any]:
-        """Adds a copied block, attention head, adapter or LSTM/GRU branch at a Transformer block."""
+    def add_part(
+        self, block: int, kind: str, part_id: Optional[str] = None,
+        target: Optional[str] = None, using: Optional[str] = None, code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Adds a copied block, attention head, adapter, LSTM/GRU branch or your own code at a
+        block, or ("replace") puts an LSTM, GRU or your code in place of attention or the MLP."""
         blocks = llm.find_blocks(self.active_model)
         if not 0 <= block < len(blocks):
             raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
@@ -1024,18 +1052,32 @@ class ModelSession:
         if part_id in {s["id"] for s in self.additions}:
             raise ValueError(f"'{part_id}' is already used.")
         spec = {"id": part_id, "type": kind, "block": block, "strength": llm.ADDITIONS[kind], "seed": block * 1000 + number}
-        self.parts[part_id] = llm.build(self.reference_model(), spec).to(self.device)  # fails here if unsupported
+        extra = {}
+        if kind == "replace":
+            if any(s["type"] == "replace" and s["block"] == block and s["target"] == target for s in self.additions):
+                raise ValueError(f"That part of block {block} is already replaced; remove the replacement first.")
+            extra = {"target": target, "using": using}
+        if kind == "code" or using == "code":
+            if not code or not code.strip():
+                raise ValueError("Write the code for the part first.")
+            extra["code"] = code
+        spec.update(extra)
+        part = llm.build(self.reference_model(), spec).to(self.device)  # fails here if unsupported
+        warning = _try_part(part, self.active_model.config.hidden_size) if "code" in spec else None
+        self.parts[part_id] = part
         self.additions.append(spec)
         self._install_hooks()
-        self.script_lines.append(f"session.add_part({block}, {kind!r}, part_id={part_id!r})")
-        return dict(spec)
+        args = "".join(f", {k}={v!r}" for k, v in extra.items())
+        self.script_lines.append(f"session.add_part({block}, {kind!r}, part_id={part_id!r}{args})")
+        return {**spec, "warning": warning} if warning else dict(spec)
 
     def set_part_strength(self, part_id: str, strength: float) -> Dict[str, Any]:
         spec = next((s for s in self.additions if s["id"] == part_id), None)
         if spec is None:
             raise KeyError(f"There is no added part '{part_id}'.")
-        if not -5.0 <= float(strength) <= 5.0:
-            raise ValueError("strength must be between -5 and 5.")
+        low, high = (0.0, 1.0) if spec["type"] == "replace" else (-5.0, 5.0)
+        if not low <= float(strength) <= high:
+            raise ValueError(f"strength must be between {low:g} and {high:g}.")
         spec["strength"] = float(strength)
         self._install_hooks()
         self.script_lines.append(f"session.set_part_strength({part_id!r}, {spec['strength']})")
@@ -1094,11 +1136,14 @@ class ModelSession:
         self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']})")
         return result
 
-    def teach(self, examples: List[str], steps: int = 20, target: str = "lora", resume: bool = False) -> Dict[str, Any]:
+    def teach(
+        self, examples: List[str], steps: int = 20, target: str = "lora", resume: bool = False,
+        part: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Trains add-on weights (or the added parts) on example sentences; see teach.py."""
-        result = teach.train(self, examples, steps, target, resume)
-        more = ", resume=True" if resume else ""
-        if result["steps"]:
+        result = teach.train(self, examples, steps, target, resume, part)
+        more = (", resume=True" if resume else "") + (f", part={part!r}" if part else "")
+        if result["steps"] or target == "imitate":
             self.script_lines.append(f"session.teach({list(examples)!r}, steps={int(steps)}, target={target!r}{more})")
         return result
 

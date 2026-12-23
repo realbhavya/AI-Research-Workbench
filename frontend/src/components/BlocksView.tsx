@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult } from "../api";
 import { ModelChange, Release } from "./ArrowPanel";
+import { PartCode } from "./PartCode";
 
 const PARTS: Record<string, string> = {
   block: "copy of this block",
@@ -8,8 +9,17 @@ const PARTS: Record<string, string> = {
   adapter: "adapter",
   lstm: "LSTM branch",
   gru: "GRU branch",
+  code: "your own side branch",
   lora: "small add-on weights (LoRA)",
 };
+const USING: Record<string, string> = { lstm: "LSTM", gru: "GRU", code: "your code" };
+const TARGET = { attn: "attention", mlp: "the MLP" };
+const REPLACEMENTS = (["attn", "mlp"] as const).flatMap((t) => ["lstm", "gru"].map((u) => ({
+  value: `replace:${t}:${u}`, label: `${USING[u]} instead of ${TARGET[t]}`,
+})));
+
+const partName = (a: BlockInfo["additions"][number]) =>
+  a.type === "replace" ? `${USING[a.using!]} instead of ${TARGET[a.target!]}` : PARTS[a.type];
 
 const percent = (p: number) => `${(p * 100).toFixed(p < 0.01 ? 2 : 1)}%`;
 
@@ -35,6 +45,8 @@ export const BlocksView: React.FC<{
   const [progress, setProgress] = useState("");
   const stop = useRef(false);
   const [open, setOpen] = useState<number[]>([]);
+  const [warning, setWarning] = useState("");
+  const [copying, setCopying] = useState<Record<string, string>>({});
   // leaving the view or the model stops a training run after its current chunk
   useEffect(() => () => void (stop.current = true), []);
   const [fact, setFact] = useState<(FactResult & { prompt: string; answer: string }) | null>(null);
@@ -90,6 +102,35 @@ export const BlocksView: React.FC<{
   const positions = blocks.map((b) => b.index);
   const swapped = (a: number, b: number) => positions.map((i) => (i === a ? b : i === b ? a : i));
 
+  const addPart = (block: number, payload: { type: string; target?: string; using?: string; code?: string },
+    message: string) =>
+    change(async () => {
+      const made = await api.editParts(modelId, "add", { block, ...payload });
+      setWarning(made.warning ?? "");
+      return made;
+    }, message);
+
+  /** Trains a replacement to give what the attention or MLP it stands in for gives. */
+  const imitate = (id: string) =>
+    ask("Training", async () => {
+      const typed = lessons.split("\n").map((l) => l.trim()).filter(Boolean);
+      const examples = typed.length ? typed : [prompt];
+      stop.current = false;
+      let done = 0;
+      let start = 0;
+      try {
+        while (done < 100 && !stop.current) {
+          const r = await api.teach(modelId, examples, 10, "imitate", done > 0, id);
+          if (!done) start = r.loss_before;
+          done += r.steps;
+          setCopying((c) => ({ ...c, [id]: `error ${percent(start)} → ${percent(r.loss_after)} after ${done} steps` }));
+          if (r.learned) break;
+        }
+      } finally {
+        await change(async () => ({}), "The replacement is now switched in. Compare text to see the difference.");
+      }
+    });
+
   const set = (b: BlockInfo, payload: object, message: string) =>
     change(() => api.setBlock(modelId, { block: b.index, ...payload }), `Block ${b.index}: ${message}.`);
   const changed = (b: BlockInfo) => b.attn_off || b.mlp_off || b.norm_off.length > 0 || !!b.activation;
@@ -102,13 +143,25 @@ export const BlocksView: React.FC<{
 
   const partRow = (a: BlockInfo["additions"][number]) => (
     <div key={a.id} className="block-part">
-      <span className="badge green">{PARTS[a.type]}</span>
+      <span className="badge green">{partName(a)}</span>
       {a.trained ? <span className="dim">trained {a.trained} steps</span> : null}
-      <Release label="Strength" value={a.strength} min={-2} max={2} step={0.1} show={(v) => v.toFixed(1)}
+      <Release label="Strength" value={a.strength} min={a.type === "replace" ? 0 : -2} max={a.type === "replace" ? 1 : 2}
+        step={0.1} show={(v) => v.toFixed(1)}
         onApply={(strength) => change(() => api.editParts(modelId, "strength", { id: a.id, strength }),
-          `${PARTS[a.type]}: strength ${strength}.`)} />
+          `${partName(a)}: strength ${strength}.`)} />
+      {a.type === "replace" && (
+        <button type="button" className="btn btn-sm btn-primary" disabled={!!busy}
+          title="Trains it to give the same output as the original, on your example sentences (or the prompt)"
+          onClick={() => imitate(a.id)}>
+          Learn to imitate
+        </button>
+      )}
+      {a.type === "replace" && busy === "Training" && (
+        <button type="button" className="btn btn-sm" onClick={() => (stop.current = true)}>Stop</button>
+      )}
+      {copying[a.id] && <span className="dim">{copying[a.id]}</span>}
       <button className="btn btn-sm" disabled={!!busy}
-        onClick={() => change(() => api.editParts(modelId, "remove", { id: a.id }), `Removed the ${PARTS[a.type]}.`)}>
+        onClick={() => change(() => api.editParts(modelId, "remove", { id: a.id }), `Removed: ${partName(a)}.`)}>
         Remove
       </button>
     </div>
@@ -214,6 +267,12 @@ export const BlocksView: React.FC<{
       </details>
       {lora && partRow(lora)}
 
+      <PartCode blocks={positions} disabled={!!busy}
+        onAdd={(block, where, code) => addPart(block,
+          where === "beside" ? { type: "code", code } : { type: "replace", target: where, using: "code", code },
+          `Your part was added to block ${block}. Turn its strength up to use it.`)} />
+      {warning && <div className="card">Warning: {warning}</div>}
+
       <label className="row dim">
         Clicking a head sets it to
         <select className="select" style={{ width: 90 }} value={strength} onChange={(e) => setStrength(Number(e.target.value))}>
@@ -273,13 +332,20 @@ export const BlocksView: React.FC<{
               if (type === "widen")
                 change(() => api.editParts(modelId, "widen", { block: b.index, count: 16 }),
                   `Block ${b.index}: MLP widened by 16 neurons.`);
-              else
-                change(() => api.editParts(modelId, "add", { block: b.index, type }),
+              else if (type.startsWith("replace:")) {
+                const [, target, using] = type.split(":");
+                addPart(b.index, { type: "replace", target, using },
+                  `Block ${b.index}: replacement added, switched out until you turn it up or train it.`);
+              } else
+                addPart(b.index, { type },
                   `Added ${PARTS[type]} to block ${b.index}. ${type === "lstm" || type === "gru"
                     ? "Its strength starts at 0." : "Answers are unchanged until it is trained."}`);
             }}>
             <option value="" disabled>+ add…</option>
-            {Object.entries(PARTS).filter(([type]) => type !== "lora").map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+            {Object.entries(PARTS).filter(([type]) => type !== "lora" && type !== "code")
+              .map(([type, label]) => <option key={type} value={type}>{label}</option>)}
+            {REPLACEMENTS.filter((r) => b.has_mlp || !r.value.includes(":mlp:"))
+              .map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
             {b.mlp_size > 0 && <option value="widen">16 more MLP neurons (now {b.mlp_size})</option>}
           </select>
           <button type="button" className={`icon-btn ${open.includes(b.index) ? "active" : ""}`}

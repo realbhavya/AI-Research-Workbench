@@ -932,11 +932,7 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session._install_hooks()
 
 
-def instantiate_model_from_source(code: str, class_name: Optional[str] = None) -> nn.Module:
-    """Instantiates an AST-checked nn.Module subclass inside a restricted namespace."""
-    _, diags = _check_ast_safety(code, allow_class_defs=True)
-    if diags:
-        raise ValueError(diags[0]["message"])
+def _sandbox_namespace() -> Dict[str, Any]:
     import collections, functools
     ns: Dict[str, Any] = {
         "__builtins__": ARCH_BUILTINS,
@@ -950,6 +946,38 @@ def instantiate_model_from_source(code: str, class_name: Optional[str] = None) -
     }
     for attr in ("Any", "Dict", "List", "Optional", "Tuple", "Union"):
         ns[attr] = getattr(typing, attr)
+    return ns
+
+
+def part_from_code(spec: Dict[str, Any], width: int) -> nn.Module:
+    """A part written by the user: `class Part(nn.Module)`, built with the model's width.
+    Same restrictions as the Code tab."""
+    code = spec["code"]
+    _, diags = _check_ast_safety(code, allow_class_defs=True)
+    if diags:
+        raise ValueError(f"Line {diags[0]['line']}: {diags[0]['message']}")
+    ns = _sandbox_namespace()
+    try:
+        exec(compile(code, "<part.py>", "exec"), ns, ns)
+        cls = ns.get("Part")
+        if not (isinstance(cls, type) and issubclass(cls, nn.Module)):
+            raise ValueError("Name your class Part and base it on nn.Module.")
+        return cls(width)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Your code failed: {type(exc).__name__}: {exc}")
+
+
+llm.load_code = part_from_code
+
+
+def instantiate_model_from_source(code: str, class_name: Optional[str] = None) -> nn.Module:
+    """Instantiates an AST-checked nn.Module subclass inside a restricted namespace."""
+    _, diags = _check_ast_safety(code, allow_class_defs=True)
+    if diags:
+        raise ValueError(diags[0]["message"])
+    ns = _sandbox_namespace()
     exec(compile(code, "<architecture.py>", "exec"), ns, ns)
     candidates = [
         (k, v) for k, v in ns.items()
@@ -1380,6 +1408,13 @@ def export_standalone_package(
         # the export runs the same hook code as the workbench
         shutil.copyfile(llm.__file__, pkg_dir / "llm_edits.py")
         files_written.append("llm_edits.py")
+    for spec in session.additions:
+        if "code" in spec:  # your own parts, one file each
+            (pkg_dir / f"part_{spec['id']}.py").write_text(
+                "import math\nfrom typing import Any, Dict, List, Optional, Tuple, Union\n\n"
+                "import torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\n" + spec["code"],
+                encoding="utf-8")
+            files_written.append(f"part_{spec['id']}.py")
     if session.additions:
         torch.save({s["id"]: {k: v.cpu() for k, v in session.parts[s["id"]].state_dict().items()}
                     for s in session.additions}, pkg_dir / "additions.pt")
@@ -1440,7 +1475,10 @@ def export_standalone_package(
         'additions = cfg.get("additions", [])',
         "parts = {}",
         "if additions:",
+        "    import importlib, sys",
         "    import llm_edits",
+        "    sys.path.insert(0, str(HERE))",
+        "    llm_edits.load_code = lambda spec, width: importlib.import_module('part_' + spec['id']).Part(width)",
         '    saved = torch.load(HERE / "additions.pt", map_location="cpu")',
         "    for spec in additions:",
         '        parts[spec["id"]] = llm_edits.build(model, spec)',

@@ -21,13 +21,16 @@ LEARNING_RATE = {"block": 1e-4}
 LEARNED = 0.15          # average loss on the examples at which training stops
 KEEP = 4.0              # how strongly the control sentences are held in place
 MAX_EXAMPLE_TOKENS = 128
+COPIED = 0.02           # relative error at which a replacement counts as a copy
 
 
-def train(session: Any, examples: List[str], steps: int, target: str, resume: bool) -> Dict[str, Any]:
+def train(
+    session: Any, examples: List[str], steps: int, target: str, resume: bool, part: str = None
+) -> Dict[str, Any]:
     if not 1 <= int(steps) <= 200:
         raise ValueError("Train between 1 and 200 steps at a time.")
-    if target not in ("lora", "parts"):
-        raise ValueError("target is 'lora' or 'parts'.")
+    if target not in ("lora", "parts", "imitate"):
+        raise ValueError("target is 'lora', 'parts' or 'imitate'.")
     llm.find_blocks(session.active_model)  # refuses anything that isn't a Transformer
     data = []
     for text in examples:
@@ -37,6 +40,9 @@ def train(session: Any, examples: List[str], steps: int, target: str, resume: bo
         data.append(ids.to(session.device))
     if not 1 <= len(data) <= 50:
         raise ValueError("Give between 1 and 50 examples, one sentence each.")
+
+    if target == "imitate":
+        return _imitate(session, data, int(steps), resume, part)
 
     if resume:
         chosen, modules, optimiser, usual = session.teacher or ([], [], None, [])
@@ -86,6 +92,72 @@ def train(session: Any, examples: List[str], steps: int, target: str, resume: bo
     return {"loss_before": before, "loss_after": now, "steps": done, "learned": now <= LEARNED, "parts": chosen}
 
 
+def _imitate(session: Any, data: List[torch.Tensor], steps: int, resume: bool, part: str) -> Dict[str, Any]:
+    """Trains a replacement to give the output of the attention or MLP it stands in for, on the
+    example sentences. The error is relative: 0 is a perfect copy, 1 no better than a constant."""
+    spec = next((s for s in session.additions if s["id"] == part and s["type"] == "replace"), None)
+    if spec is None:
+        raise ValueError("Only a replacement can learn to imitate.")
+    if resume:
+        chosen, modules, optimiser, _ = session.teacher or ([], [], None, [])
+        if chosen != [part] or session.parts.get(part) is not modules[0]:
+            raise ValueError("The model changed since that training run; start a new one.")
+    else:
+        session.parts[part] = copy.deepcopy(session.parts[part])  # earlier undo steps keep the old one
+        if not list(session.parts[part].parameters()):
+            raise ValueError("Your part has no weights, so there is nothing to train.")
+        optimiser = torch.optim.Adam(session.parts[part].parameters(), lr=1e-2)
+        session.teacher = ([part], [session.parts[part]], optimiser, [])
+
+    # what the original receives and returns, with the replacement switched out
+    pairs: List[Any] = []
+    strength, spec["strength"] = spec["strength"], 0.0
+    session._install_hooks()
+    block = llm.find_blocks(session.active_model)[spec["block"]]
+    watch = llm.target_of(block, spec["target"]).register_forward_hook(
+        lambda _m, args, kwargs, out: pairs.append((
+            (args[0] if args else kwargs["hidden_states"]).detach(),
+            (out[0] if isinstance(out, tuple) else out).detach())),
+        with_kwargs=True)
+    try:
+        with torch.no_grad():
+            for ids in data:
+                session.active_model(ids, use_cache=False)
+    finally:
+        watch.remove()
+        spec["strength"] = strength
+        session._install_hooks()
+
+    module = session.parts[part]
+    params = list(module.parameters())
+    spread = torch.cat([y.flatten(0, -2) for _, y in pairs]).var(0).mean().clamp_min(1e-8)
+
+    def error(i: int) -> torch.Tensor:
+        x, y = pairs[i]
+        return F.mse_loss(module(x), y) / spread
+
+    def average() -> float:
+        with torch.no_grad():
+            return sum(float(error(i)) for i in range(len(pairs))) / len(pairs)
+
+    before = now = average()
+    done = 0
+    for step in range(steps):
+        if now <= COPIED:
+            break
+        done += 1
+        for p, g in zip(params, torch.autograd.grad(error(step % len(pairs)), params, allow_unused=True)):
+            p.grad = g
+        optimiser.step()
+        if (step + 1) % len(pairs) == 0 or step + 1 == steps:
+            now = average()
+    now = average()
+    spec["trained"] = spec.get("trained", 0) + done
+    spec["strength"] = 1.0  # swap it in, so the text shows how good the copy is
+    session._install_hooks()
+    return {"loss_before": before, "loss_after": now, "steps": done, "learned": now <= COPIED, "parts": [part]}
+
+
 def _usual(session: Any) -> List[Any]:
     """What the model says now on the control sentences, which training should keep."""
     out = []
@@ -106,9 +178,10 @@ def _prepare(session: Any, target: str) -> List[str]:
             session.additions.append(spec)
         chosen = [s for s in session.additions if s["type"] == "lora"]
     else:
-        chosen = [s for s in session.additions if s["type"] != "lora"]
+        chosen = [s for s in session.additions
+                  if s["type"] != "lora" and any(True for _ in session.parts[s["id"]].parameters())]
         if not chosen:
-            raise ValueError("Add a part to a block first, or train the small add-on weights instead.")
+            raise ValueError("Add a part with weights to a block first, or train the small add-on weights instead.")
     for spec in chosen:
         if spec["strength"] == 0:
             spec["strength"] = 1.0  # a part at strength 0 can't learn

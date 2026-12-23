@@ -788,6 +788,74 @@ for mid, folder, norms, attn_name in (("wg", three["three_gpt2"], ["ln_1", "ln_2
     for bad in (dict(norm="nope", norm_on=False), dict(activation="swish"), dict(norm=norms[0])):
         post(f"/models/{mid}/blocks/set", status=400, block=0, **bad)
 
+# -------- replace attention or the MLP, with an LSTM, a GRU or your own code --------
+AVERAGE = """
+class Part(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.mix = nn.Linear(width, width)
+
+    def forward(self, x):
+        counts = torch.arange(1, x.shape[1] + 1, device=x.device).view(1, -1, 1)
+        return self.mix(x.cumsum(1) / counts)
+"""
+for mid, folder in (("pg", three["three_gpt2"]), ("pl", three["three_llama"])):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    clean = logits()
+    for block, target, using in ((0, "attn", "lstm"), (1, "mlp", "gru"), (2, "attn", "code")):
+        made = post(f"/models/{mid}/blocks/add", block=block, type="replace", target=target, using=using,
+                    code=AVERAGE if using == "code" else None)
+        assert made["strength"] == 0 and torch.equal(logits(), clean), "a replacement starts switched out"
+        post(f"/models/{mid}/blocks/strength", id=made["id"], strength=1.0)
+        assert not torch.allclose(logits(), clean), (mid, target, using)
+        post(f"/models/{mid}/blocks/strength", id=made["id"], strength=0.0)
+    post(f"/models/{mid}/blocks/add", status=400, block=0, type="replace", target="attn", using="gru")
+    post(f"/models/{mid}/blocks/strength", status=400, id="a1", strength=2.0)
+
+    # learning to imitate brings it closer to the original
+    first = post(f"/models/{mid}/blocks/teach", examples=lines, steps=20, target="imitate", part="a1")
+    later = post(f"/models/{mid}/blocks/teach", examples=lines, steps=100, target="imitate", part="a1", resume=True)
+    assert later["loss_after"] < 0.5 * first["loss_before"], (first, later)
+    assert s.additions[0]["strength"] == 1.0 and s.additions[0]["trained"] == first["steps"] + later["steps"], s.additions
+    copied = logits()
+    post(f"/models/{mid}/blocks/teach", status=400, examples=lines, target="imitate", part="zz")
+
+    # your own code: trains, saves, replays and exports like the rest
+    post(f"/models/{mid}/blocks/teach", examples=lines, steps=10, target="imitate", part="a3")
+    post(f"/models/{mid}/blocks/add", block=0, type="code", code=AVERAGE)
+    post(f"/models/{mid}/blocks/strength", id="a4", strength=0.5)
+    mine = logits()
+    assert not torch.allclose(mine, copied)
+    post(f"/models/{mid}/branches/commit", name="replaced")
+    exported_says(s, mid, f"replaced_{mid}")
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    res = post(f"/models/{mid}r/script/run", script="\n".join(s.script_lines))
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, mine, atol=1e-3), ("replay", res)
+    post(f"/models/{mid}/blocks/layout", order=[2, 1, 0])
+    assert [a["block"] for a in s.additions] == [2, 1, 0, 2], s.additions
+    post(f"/models/{mid}/branches/checkout", name="replaced")
+    assert torch.allclose(logits(), mine), "branch reload"
+
+# code that must be refused, and code that looks ahead is flagged
+s = load("pc", key=three["three_gpt2"], source_type="huggingface", local_files_only=True)
+good = "class Part(nn.Module):\n    def __init__(self, width):\n        super().__init__()\n    def forward(self, x):\n        return "
+for code, why in (("import os\n" + good + "x", "Disallowed"), (good + "x.sum(-1)", "same shape"),
+                  (good + "x / 0 * 0", "NaN"), (good + "undefined_name", "failed"),
+                  ("x = 1", "Name your class"), ("class Part(", "SyntaxError"), ("", "Write the code")):
+    r = c.post("/models/pc/blocks/add", json={"block": 0, "type": "code", "code": code})
+    assert r.status_code == 400 and why in r.text, (code, r.text)
+assert not s.additions and not s.undo_stack
+assert "after it" in post("/models/pc/blocks/add", block=0, type="code", code=good + "x.flip(1)")["warning"]
+assert "warning" not in post("/models/pc/blocks/add", block=1, type="code", code=good + "x * 2")
+post("/models/pc/blocks/teach", status=400, examples=lines, target="parts")  # no weights to train
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
 

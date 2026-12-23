@@ -244,7 +244,7 @@ export const api = {
 
   /** Add a part, change its strength, remove it, or widen an MLP. */
   editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen" | "layout", payload: object) =>
-    req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/${action}`, {
+    req<{ impact_diff?: EvalDiffResponse; warning?: string }>(`/models/${encodeURIComponent(modelId)}/blocks/${action}`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -255,10 +255,11 @@ export const api = {
       body: JSON.stringify({ prompt, answer }),
     }),
 
-  teach: (modelId: string, examples: string[], steps: number, target: "lora" | "parts", resume: boolean) =>
+  teach: (modelId: string, examples: string[], steps: number, target: "lora" | "parts" | "imitate", resume: boolean,
+    part?: string) =>
     req<{ loss_before: number; loss_after: number; steps: number; learned: boolean; impact_diff?: EvalDiffResponse }>(
       `/models/${encodeURIComponent(modelId)}/blocks/teach`,
-      { method: "POST", body: JSON.stringify({ examples, steps, target, resume }) }
+      { method: "POST", body: JSON.stringify({ examples, steps, target, resume, part }) }
     ),
 
   scanBlocks: (modelId: string, prompt: string, answer: string) =>
@@ -625,7 +626,7 @@ export interface BlockInfo {
   norm_off: string[];
   has_activation: boolean;
   activation: string;
-  additions: { id: string; type: string; strength: number; trained?: number }[];
+  additions: { id: string; type: string; strength: number; trained?: number; target?: "attn" | "mlp"; using?: string }[];
   /** Neurons inside the block's MLP; 0 if it can't be widened. */
   mlp_size: number;
 }

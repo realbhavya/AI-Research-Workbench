@@ -5,6 +5,8 @@ layer names never change.
 `edits` is {block number (str): {"skip": bool, "heads": {head number (str): scale},
 "attn_off": bool, "mlp_off": bool, "norm_off": [names], "activation": name}}; all optional.
 `additions` is [{"id", "type", "block", "strength", "seed"}]; each part lives beside the model.
+A "replace" part also has "target" ("attn" or "mlp") and "using" ("lstm", "gru" or "code");
+its strength blends from the original (0) to the replacement (1). Code parts carry "code".
 Only torch is imported here: exported packages ship a copy of this file.
 """
 import copy
@@ -151,7 +153,10 @@ def install(
                 handles.append(target.register_forward_hook(_add_on(part.pairs[name], strength)))
             continue
         block = blocks[spec["block"]]
-        if spec["type"] == "head":
+        if spec["type"] == "replace":
+            handles.append(target_of(block, spec["target"]).register_forward_hook(
+                _replaced(part, strength), with_kwargs=True))
+        elif spec["type"] == "head":
             handles.append(block.attention.register_forward_hook(_beside_attention(part, strength), with_kwargs=True))
         else:
             run = _copied_block if spec["type"] == "block" else _side_branch
@@ -203,6 +208,29 @@ def _beside_attention(part: nn.Module, strength: float):
         return _with_first(out, _first(out) + strength * part(x))
 
     return _hook
+
+
+def target_of(block: Block, target: str) -> nn.Module:
+    module = block.attention if target == "attn" else mlp_of(block) if target == "mlp" else None
+    if module is None:
+        raise ValueError("Replace 'attn' or 'mlp'; this model family may not keep a separate MLP module.")
+    return module
+
+
+def _replaced(part: nn.Module, strength: float):
+    def _hook(_mod: nn.Module, args: Any, kwargs: Any, out: Any) -> Any:
+        if not strength:
+            return out
+        x = args[0] if args else kwargs["hidden_states"]
+        return _with_first(out, _first(out) + strength * (part(x) - _first(out)))
+
+    return _hook
+
+
+def load_code(spec: Dict[str, Any], width: int) -> nn.Module:
+    """Builds a part from your own code. The workbench sets this to its restricted loader and
+    an exported package to a plain import, so this file never runs text as code itself."""
+    raise ValueError("Running your own code isn't set up here.")
 
 
 def _lora_targets(blocks: List[Block]) -> List[Tuple[str, nn.Module]]:
@@ -270,7 +298,7 @@ class Recurrent(nn.Module):
 
 
 # type -> the strength it starts with. A recurrent branch is random, so it starts switched off.
-ADDITIONS = {"block": 1.0, "head": 1.0, "adapter": 1.0, "lstm": 0.0, "gru": 0.0}
+ADDITIONS = {"block": 1.0, "head": 1.0, "adapter": 1.0, "lstm": 0.0, "gru": 0.0, "code": 0.0, "replace": 0.0}
 
 
 def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
@@ -310,6 +338,17 @@ def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
             _zero(part.up)
         elif kind in ("lstm", "gru"):
             part = Recurrent(nn.LSTM if kind == "lstm" else nn.GRU, width, max(1, min(64, width // 4)))
+        elif kind == "replace":
+            target_of(block, spec["target"])
+            if spec["using"] == "code":
+                part = load_code(spec, width)
+            elif spec["using"] in ("lstm", "gru"):
+                # wider than a side branch: it has a whole layer's job to do
+                part = Recurrent(nn.LSTM if spec["using"] == "lstm" else nn.GRU, width, min(256, width))
+            else:
+                raise ValueError("Replace it using 'lstm', 'gru' or 'code'.")
+        elif kind == "code":
+            part = load_code(spec, width)
         else:
             raise ValueError(f"Unknown part '{kind}'. Choose from {', '.join(ADDITIONS)}.")
     return part.to(weight.device, weight.dtype).eval()

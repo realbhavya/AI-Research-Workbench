@@ -319,6 +319,9 @@ class PromptRequest(BaseModel):
 class AddPartRequest(BaseModel):
     block: int
     type: str
+    target: Optional[str] = None
+    using: Optional[str] = None
+    code: Optional[str] = Field(None, max_length=20000)
     run_eval: bool = False
 
 
@@ -344,5 +347,6 @@ class FactRequest(BaseModel):
 class TeachRequest(BaseModel):
     examples: List[str] = Field(..., min_length=1, max_length=50)
     steps: int = Field(10, ge=1, le=200)
-    target: Literal["lora", "parts"] = "lora"
+    target: Literal["lora", "parts", "imitate"] = "lora"
     resume: bool = False
+    part: Optional[str] = None
