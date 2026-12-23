@@ -277,6 +277,11 @@ button, input, select, textarea {
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 
+.icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
 .icon-btn:hover {
   background: var(--bg-hover);
   color: var(--text);
@@ -1734,13 +1739,14 @@ aside.pane {
 .blocks-text { display: flex; flex-direction: column; gap: 4px; white-space: pre-wrap; }
 .block-row { display: flex; align-items: center; gap: 8px; }
 .block-row.skipped .head { opacity: 0.35; }
-.block-name { width: 70px; flex: none; }
+.block-name { width: 92px; flex: none; }
+.block-move { display: flex; flex: none; }
 .head { min-width: 30px; height: 26px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--bg-card); color: var(--text); font: 11px monospace; cursor: pointer; }
 .head:hover { border-color: var(--accent); }
 .head.changed { border: 2px solid var(--red); }
 .item-row > * { min-width: 0; overflow-wrap: anywhere; }
 .block-add { width: 90px; flex: none; }
-.block-part { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: 78px; }
+.block-part { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: 100px; }
 .blocks-list { border: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .blocks-teach { display: flex; flex-direction: column; gap: 6px; }
 .blocks-teach summary { cursor: pointer; }

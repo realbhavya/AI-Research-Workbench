@@ -300,6 +300,11 @@ class BlockRequest(BaseModel):
     run_eval: bool = False
 
 
+class LayoutRequest(BaseModel):
+    order: List[int] = Field(..., min_length=1, max_length=512)
+    run_eval: bool = False
+
+
 class PromptRequest(BaseModel):
     prompt: str = Field(..., max_length=4000)
     answer: str = Field("", max_length=200)

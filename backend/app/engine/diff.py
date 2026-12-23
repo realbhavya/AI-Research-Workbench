@@ -57,7 +57,7 @@ def _weight_diagnostics(session: ModelSession) -> Dict[str, Any]:
         edit_mod = get_module(session.active_model, name)
         ew = get_canonical_weight(edit_mod).cpu().float()
         try:
-            base_mod = get_module(session.base_model, name)
+            base_mod = get_module(session.reference_model(), name)
             bw = get_canonical_weight(base_mod).cpu().float()
             has_base = True
         except (AttributeError, KeyError, IndexError):

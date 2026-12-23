@@ -257,10 +257,16 @@ def _apply_physical_slice_pair(
 def _apply_shape_op(model: nn.Module, op: Dict[str, Any]) -> None:
     if op.get("op") == "widen":
         widen(model, op["grow_out"], op["grow_in"], op["count"])
+    elif op.get("op") == "layout":
+        llm.set_layout(model, op["order"])
     elif op.get("op") == "grow":
         grow_layers(model, op["layer"], op["next_layer"], op["count"])
     else:
         _apply_physical_slice_pair(model, op["layer"], op["next_layer"], op["keep"])
+
+
+# shape ops that change which layers exist, not just their neuron counts
+STRUCTURAL_OPS = ("layout",)
 
 
 def _auto_device(requested: Optional[str]) -> str:
@@ -298,6 +304,8 @@ class ModelSession:
         self.inserts: List[Dict[str, Any]] = []         # layers added on an arrow
         self.blocks: Dict[str, Dict[str, Any]] = {}     # Transformer heads and blocks, see llm.py
         self.additions: List[Dict[str, Any]] = []       # parts added to a Transformer, see llm.py
+        self._reference: Optional[Tuple[List[Dict[str, Any]], nn.Module]] = None
+        self.slices: List[Dict[str, Any]] = []          # shape changes, replayed in order
         self.parts: Dict[str, nn.Module] = {}           # their modules, by id
         self.teacher: Any = None                        # optimiser of the current training run
         self.base_model, self.meta = self._load_base_model()
@@ -317,7 +325,6 @@ class ModelSession:
         self.edge_soft_mutes: Dict[str, Dict[str, float]] = {}        # layer -> {"o:i": orig_val}
         self.extra_connections: List[Dict[str, Any]] = []
         self.extra_conn_weights: Dict[str, torch.Tensor] = {}         # conn_id -> (dst_out, src_out)
-        self.slices: List[Dict[str, Any]] = []
         self.steering_vectors: Dict[str, Dict[str, Any]] = {}
         self.precision_map: Dict[str, str] = {}
         self._fp32_weight_backups: Dict[str, torch.Tensor] = {}
@@ -428,7 +435,19 @@ class ModelSession:
         for ins in self.inserts:
             if ins["name"] == name:
                 return pass_through(ins["dim"])
-        return get_module(self.base_model, name)
+        return get_module(self.reference_model(), name)
+
+    def reference_model(self) -> nn.Module:
+        """The untouched weights in the current block layout; new parts and comparisons start here."""
+        ops = [op for op in self.slices if op.get("op") in STRUCTURAL_OPS]
+        if not ops:
+            return self.base_model
+        if self._reference is None or self._reference[0] != ops:
+            model = copy.deepcopy(self.base_model).to("cpu").eval()
+            for op in ops:
+                _apply_shape_op(model, op)
+            self._reference = (copy.deepcopy(ops), model)
+        return self._reference[1]
 
     def _infer_paired_layers_for(self, model: nn.Module) -> Dict[str, str]:
         pairs: Dict[str, str] = {}
@@ -519,7 +538,7 @@ class ModelSession:
 
         for spec in self.additions:
             if spec["id"] not in self.parts:
-                self.parts[spec["id"]] = llm.build(self.base_model, spec).to(self.device)
+                self.parts[spec["id"]] = llm.build(self.reference_model(), spec).to(self.device)
         self._hooks.extend(llm.install(self.active_model, self.blocks, self.additions, self.parts))
         if getattr(self.active_model, "generation_config", None) is not None:
             # added parts don't keep a text cache, so generate the slow, exact way while any exist
@@ -905,6 +924,61 @@ class ModelSession:
         self.script_lines.append(f"session.set_block({block}, {args})")
         return {"block": block, "edit": self.blocks.get(str(block))}
 
+    def set_layout(self, order: List[int]) -> Dict[str, Any]:
+        """Moves, copies and deletes whole blocks: position n gets the block now at order[n]."""
+        blocks = llm.find_blocks(self.active_model)
+        order = [int(i) for i in order]
+        if not order or any(not 0 <= i < len(blocks) for i in order):
+            raise ValueError(f"Block numbers go from 0 to {len(blocks) - 1}, and at least one block must remain.")
+        if order == list(range(len(blocks))):
+            raise ValueError("That is the order the blocks are already in.")
+        most = 2 * len(llm.find_blocks(self.base_model))
+        if len(order) > most:
+            raise ValueError(f"This model can have at most {most} blocks (twice the original).")
+        prefix = blocks[0].name.rsplit(".", 1)[0] + "."
+        # ponytail: edits tied to a layer's name block a move; renaming them along is the upgrade
+        tied = [what for what, names in (
+            ("neuron mutes", [k for k, v in self.soft_masks.items() if (v == 0).any()]),
+            ("arrow controls", self.links),
+            ("skip wires", [c[k] for c in self.extra_connections for k in ("source_layer", "target_layer")]),
+            ("steering", self.steering_vectors),
+            ("precision changes", self.precision_map),
+            ("muted weights", [k for k, v in self.edge_soft_mutes.items() if v]),
+            ("added arrow layers", [i["before"] for i in self.inserts]),
+        ) if any(n.startswith(prefix) for n in names)]
+        if any(s["type"] == "lora" for s in self.additions):
+            tied.append("the trained add-on (LoRA)")
+        if tied:
+            raise ValueError(f"Remove these first, they are tied to block positions: {', '.join(tied)}.")
+
+        def moved(store: Dict[str, Any]) -> Dict[str, Any]:
+            out = {k: v for k, v in store.items() if not k.startswith(prefix)}
+            for new, old in enumerate(order):
+                start = f"{prefix}{old}."
+                for key, value in store.items():
+                    if key.startswith(start):
+                        out[f"{prefix}{new}.{key[len(start):]}"] = copy.deepcopy(value)
+            return out
+
+        self._clear_hooks()
+        llm.set_layout(self.active_model, order)
+        self.slices.append({"op": "layout", "order": order})
+        for name in ("orig_out_map", "orig_in_map", "soft_masks", "dormancy_meta"):
+            setattr(self, name, moved(getattr(self, name)))
+        # switches follow their block, copies included; an added part stays with the first one
+        self.blocks = {str(new): copy.deepcopy(self.blocks[str(old)])
+                       for new, old in enumerate(order) if str(old) in self.blocks}
+        kept = [s for s in self.additions if s["block"] in order]
+        for gone in self.additions:
+            if gone not in kept:
+                self.parts.pop(gone["id"], None)
+        self.additions = [{**s, "block": order.index(s["block"])} for s in kept]
+        self.layer_names = self._discover_layers(self.active_model)
+        self.paired_next = self._infer_paired_layers_for(self.active_model)
+        self._install_hooks()
+        self.script_lines.append(f"session.set_layout({order})")
+        return {"blocks": len(order)}
+
     def add_part(self, block: int, kind: str, part_id: Optional[str] = None) -> Dict[str, Any]:
         """Adds a copied block, attention head, adapter or LSTM/GRU branch at a Transformer block."""
         blocks = llm.find_blocks(self.active_model)
@@ -922,7 +996,7 @@ class ModelSession:
         if part_id in {s["id"] for s in self.additions}:
             raise ValueError(f"'{part_id}' is already used.")
         spec = {"id": part_id, "type": kind, "block": block, "strength": llm.ADDITIONS[kind], "seed": block * 1000 + number}
-        self.parts[part_id] = llm.build(self.base_model, spec).to(self.device)  # fails here if unsupported
+        self.parts[part_id] = llm.build(self.reference_model(), spec).to(self.device)  # fails here if unsupported
         self.additions.append(spec)
         self._install_hooks()
         self.script_lines.append(f"session.add_part({block}, {kind!r}, part_id={part_id!r})")
@@ -961,7 +1035,7 @@ class ModelSession:
                 raise ValueError(f"Set '{name}' back to FP32 first.")
             if name in self.links or any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
                 raise ValueError(f"Remove the arrow controls and skip wires on '{name}' first.")
-        original = get_layer_dims(get_module(self.base_model, down))[0]
+        original = get_layer_dims(get_module(self.reference_model(), down))[0]
         if get_layer_dims(get_module(self.active_model, down))[0] + count > 2 * original:
             raise ValueError(f"An MLP can be at most twice its original {original} neurons.")
         self._clear_hooks()
@@ -1508,19 +1582,19 @@ class ModelSession:
         self.blocks = copy.deepcopy(meta.get("blocks", {}))
         self.additions = copy.deepcopy(meta.get("additions", []))
         self.parts = {}
+        self.slices = copy.deepcopy(meta.get("slices", []))  # parts are built to this layout
         for spec in self.additions:
             if spec.get("trained"):
                 prefix = f"part::{spec['id']}::"
-                part = llm.build(self.base_model, spec)
+                part = llm.build(self.reference_model(), spec)
                 part.load_state_dict({k[len(prefix):]: v for k, v in extra_weights.items() if k.startswith(prefix)})
                 self.parts[spec["id"]] = part.to(self.device)
         extra_weights = {k: v for k, v in extra_weights.items() if not k.startswith("part::")}
         add_inserted(rebuilt, self.inserts)
-        self.layer_names = self._discover_layers(rebuilt)
-        self.paired_next = self._infer_paired_layers_for(rebuilt)
-        self.slices = copy.deepcopy(meta.get("slices", []))
         for sl in self.slices:
             _apply_shape_op(rebuilt, sl)
+        self.layer_names = self._discover_layers(rebuilt)
+        self.paired_next = self._infer_paired_layers_for(rebuilt)
 
         params = dict(rebuilt.named_parameters())
         for name, delta in deltas.items():

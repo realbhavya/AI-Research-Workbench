@@ -83,6 +83,12 @@ export const BlocksView: React.FC<{
       }
     });
 
+  /** `order[n]` is the block that ends up in position n: moving, copying and deleting. */
+  const layout = (order: number[], message: string) =>
+    change(() => api.editParts(modelId, "layout", { order }), message);
+  const positions = blocks.map((b) => b.index);
+  const swapped = (a: number, b: number) => positions.map((i) => (i === a ? b : i === b ? a : i));
+
   const partRow = (a: BlockInfo["additions"][number]) => (
     <div key={a.id} className="block-part">
       <span className="badge green">{PARTS[a.type]}</span>
@@ -211,7 +217,23 @@ export const BlocksView: React.FC<{
       {blocks.map((b) => (
         <React.Fragment key={b.index}>
         <div className={`block-row ${b.skipped ? "skipped" : ""}`}>
-          <span className="mono block-name" title={b.name}>block {b.index}</span>
+          <span className="mono block-name" title={b.name}>
+            block {b.index}{b.origin !== b.index && <span className="dim"> ({b.origin})</span>}
+          </span>
+          <span className="block-move">
+            <button type="button" className="icon-btn" aria-label={`Move block ${b.index} up`} title="Move up"
+              disabled={b.index === 0}
+              onClick={() => layout(swapped(b.index - 1, b.index), `Block ${b.index} moved up.`)}>↑</button>
+            <button type="button" className="icon-btn" aria-label={`Move block ${b.index} down`} title="Move down"
+              disabled={b.index === blocks.length - 1}
+              onClick={() => layout(swapped(b.index, b.index + 1), `Block ${b.index} moved down.`)}>↓</button>
+            <button type="button" className="icon-btn" aria-label={`Copy block ${b.index}`}
+              title="Insert a copy of this block, with its weights, right after it"
+              onClick={() => layout(positions.flatMap((i) => (i === b.index ? [i, i] : [i])), `Block ${b.index} copied.`)}>⧉</button>
+            <button type="button" className="icon-btn" aria-label={`Delete block ${b.index}`}
+              title="Delete this block and its weights. Undo brings it back." disabled={blocks.length === 1}
+              onClick={() => layout(positions.filter((i) => i !== b.index), `Block ${b.index} deleted.`)}>✕</button>
+          </span>
           <button className={`btn btn-sm ${b.skipped ? "btn-warn" : ""}`} aria-pressed={b.skipped}
             style={{ boxShadow: scan ? `inset 0 -4px 0 ${heat(scan.blocks[b.index])}` : undefined }}
             title={`Skip this whole block.${effect(scan?.blocks[b.index])}`}

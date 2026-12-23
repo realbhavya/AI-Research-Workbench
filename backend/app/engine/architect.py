@@ -103,6 +103,7 @@ ALLOWED_SCRIPT_METHODS = {
     "remove_layer",
     "add_neurons",
     "set_block",
+    "set_layout",
     "add_part",
     "set_part_strength",
     "remove_part",

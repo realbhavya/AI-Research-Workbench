@@ -1,5 +1,5 @@
 """Checks for the security and bug fixes. Uses a throwaway workspace."""
-import json, os, shutil, subprocess, sys, tempfile
+import copy, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 TMP = tempfile.mkdtemp(prefix="wb_verify_")
@@ -684,6 +684,70 @@ for mid, folder in (("tg", sharp["sharpgpt2"]), ("tl", sharp["sharpllama"])):
     post(f"/models/{mid}/blocks/teach", status=400, examples=["x"], steps=1)
     post(f"/models/{mid}/blocks/remove", id=s.additions[0]["id"])
     post(f"/models/{mid}/blocks/teach", status=400, examples=lines, target="parts", resume=True)
+
+# -------- move, copy and delete blocks --------
+three = {}
+for name, cls, config in (
+    ("three_gpt2", GPT2LMHeadModel, GPT2Config(vocab_size=32, n_embd=16, n_layer=3, n_head=2, n_positions=64, initializer_range=0.4, eos_token_id=0, bos_token_id=0)),
+    ("three_llama", LlamaForCausalLM, LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=3, num_attention_heads=2, num_key_value_heads=1, initializer_range=0.4, eos_token_id=0, bos_token_id=0)),
+):
+    three[name] = os.path.join(TMP, name)
+    PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(three[name])
+    torch.manual_seed(1)
+    cls(config).save_pretrained(three[name])
+
+for mid, folder in (("mg", three["three_gpt2"]), ("ml", three["three_llama"])):
+    s = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    ids = s.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+
+    def logits():
+        with torch.no_grad():
+            return s.active_model(ids).logits
+
+    def size():
+        return sum(p.numel() for p in s.active_model.parameters())
+
+    clean, full = logits(), size()
+    post(f"/models/{mid}/blocks/set", block=2, head=1, scale=0.0)
+    post(f"/models/{mid}/blocks/add", block=1, type="adapter")
+    post(f"/models/{mid}/blocks/set", block=2, head=1, scale=1.0)
+    post(f"/models/{mid}/blocks/layout", order=[1, 0, 2])
+    swapped = logits()
+    assert not torch.allclose(swapped, clean), "reordering blocks must change the output"
+    assert s.additions[0]["block"] == 0, "an added part follows its block"
+    with torch.no_grad():  # the same order built by hand
+        from app.engine import llm
+        hand = copy.deepcopy(s.base_model)
+        llm.set_layout(hand, [1, 0, 2])
+        assert torch.allclose(hand(ids).logits, swapped, atol=1e-6)
+    post(f"/models/{mid}/blocks/layout", order=[0, 1, 2, 2])
+    assert size() > full and len(c.get(f"/models/{mid}/blocks").json()["blocks"]) == 4
+    post(f"/models/{mid}/blocks/layout", order=[1, 2, 3])
+    assert not s.additions, "deleting a block drops its parts"
+    post(f"/models/{mid}/blocks/layout", order=[0, 2])
+    assert size() < full, "deleting must make the model smaller"
+    assert [b["origin"] for b in c.get(f"/models/{mid}/blocks").json()["blocks"]] == [0, 2]
+    assert not any(n.startswith(("transformer.h.2.", "model.layers.2.")) for n in s.layer_names)
+    small = logits()
+    post(f"/models/{mid}/eval")
+    post(f"/models/{mid}/trace/run")
+    made = post(f"/models/{mid}/blocks/generate", prompt="Hello world", max_new_tokens=4)
+    assert "after" in made
+    post(f"/models/{mid}/branches/commit", name="small")
+    exported_says(s, mid, f"layout_{mid}")
+    log = "\n".join(s.script_lines)
+    again = load(mid + "r", key=folder, source_type="huggingface", local_files_only=True)
+    res = post(f"/models/{mid}r/script/run", script=log)
+    with torch.no_grad():
+        assert torch.allclose(again.active_model(ids).logits, small, atol=1e-6), ("replay", res)
+    post(f"/models/{mid}/undo")
+    assert len(s.additions) == 0 and len(c.get(f"/models/{mid}/blocks").json()["blocks"]) == 3
+    post(f"/models/{mid}/branches/checkout", name="small")
+    assert torch.allclose(logits(), small, atol=1e-6), "branch reload"
+    for bad in ([], [0, 9], [0, 1], [0] * 7):
+        post(f"/models/{mid}/blocks/layout", status=422 if not bad else 400, order=bad)
+    post(f"/models/{mid}/blocks/teach", examples=["The capital of France is Hello"], steps=1)
+    post(f"/models/{mid}/blocks/layout", status=400, order=[1, 0])
 
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text

@@ -51,6 +51,26 @@ def find_blocks(model: nn.Module) -> List[Block]:
     return best
 
 
+def set_layout(model: nn.Module, order: List[int]) -> None:
+    """Rebuilds the block stack in place: block `order[n]` ends up in position n.
+    Leaving a number out deletes that block; repeating one adds a copy."""
+    stack_name = find_blocks(model)[0].name.rsplit(".", 1)[0]
+    stack = model.get_submodule(stack_name)
+    if not order or any(not 0 <= i < len(stack) for i in order):
+        raise ValueError(f"Block numbers go from 0 to {len(stack) - 1}, and at least one block must remain.")
+    new = [copy.deepcopy(stack[i]) if i in order[:n] else stack[i] for n, i in enumerate(order)]
+    parent, _, leaf = stack_name.rpartition(".")
+    setattr(model.get_submodule(parent), leaf, nn.ModuleList(new).train(model.training))
+    for n, block in enumerate(new):
+        for module in block.modules():
+            if hasattr(module, "layer_idx"):
+                module.layer_idx = n
+    types = getattr(model.config, "layer_types", None)
+    model.config.num_hidden_layers = len(new)
+    if types:
+        model.config.layer_types = [types[i] for i in order]
+
+
 def head_width(block: Block) -> int:
     w = block.proj.weight
     inputs = w.shape[0] if block.proj.__class__.__name__ == "Conv1D" else w.shape[1]
@@ -279,10 +299,15 @@ def mlp_layers(model: nn.Module, block: Block) -> Tuple[List[str], str]:
 def describe(session: Any) -> Dict[str, Any]:
     out = []
     model = session.active_model
+    origin = list(range(len(find_blocks(session.base_model))))
+    for op in session.slices:
+        if op.get("op") == "layout":
+            origin = [origin[i] for i in op["order"]]
     for i, block in enumerate(find_blocks(model)):
         edit = session.blocks.get(str(i), {})
         out.append({
             "index": i,
+            "origin": origin[i],
             "name": block.name,
             "heads": block.heads,
             "scales": [edit.get("heads", {}).get(str(h), 1.0) for h in range(block.heads)],

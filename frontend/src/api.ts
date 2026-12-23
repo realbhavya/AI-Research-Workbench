@@ -240,7 +240,7 @@ export const api = {
     }),
 
   /** Add a part, change its strength, remove it, or widen an MLP. */
-  editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen", payload: object) =>
+  editParts: (modelId: string, action: "add" | "strength" | "remove" | "widen" | "layout", payload: object) =>
     req<{ impact_diff?: EvalDiffResponse }>(`/models/${encodeURIComponent(modelId)}/blocks/${action}`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -609,6 +609,8 @@ export const api = {
 
 export interface BlockInfo {
   index: number;
+  /** Which block of the original model this is. */
+  origin: number;
   name: string;
   heads: number;
   scales: number[];

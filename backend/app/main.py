@@ -37,7 +37,7 @@ from app.engine.tracer import (
 )
 from app.schemas import (
     AddPartRequest,
-    BlockRequest,
+    BlockRequest, LayoutRequest,
     TeachRequest,
     FactRequest,
     PartRequest,
@@ -297,6 +297,11 @@ def _block_change(model_id: str, run_eval: bool, change):
         return result
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/blocks/layout")
+def set_layout(model_id: str, req: LayoutRequest):
+    return _block_change(model_id, req.run_eval, lambda s: s.set_layout(req.order))
 
 
 @app.post("/models/{model_id}/blocks/add")

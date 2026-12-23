@@ -102,7 +102,7 @@ def _prepare(session: Any, target: str) -> List[str]:
     if target == "lora":
         if not any(s["type"] == "lora" for s in session.additions):
             spec = {"id": "lora", "type": "lora", "block": None, "strength": 1.0, "seed": 1}
-            session.parts["lora"] = llm.build(session.base_model, spec).to(session.device)
+            session.parts["lora"] = llm.build(session.reference_model(), spec).to(session.device)
             session.additions.append(spec)
         chosen = [s for s in session.additions if s["type"] == "lora"]
     else:
