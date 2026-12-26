@@ -10,11 +10,15 @@ It is built for researchers, students and engineers who want to *see* how a netw
 - **Frontend:** React 18 + TypeScript + Vite 5 + React Flow 11
 - **AI access:** a built-in MCP server, so Claude or another AI client can run experiments for you in plain English
 
+![GPT-2 Small with three attention heads switched off: the original and edited text side by side, with the change in each next-word probability](docs/screenshots/gpt2_blocks.png)
+<p align="center"><sub>GPT-2 Small with three attention heads switched off (✕): the original and edited continuations side by side.</sub></p>
+
 ---
 
 ## Contents
 
 - [Highlights](#highlights)
+- [Screenshots](#screenshots)
 - [What you can do](#what-you-can-do)
 - [Built-in models](#built-in-models)
 - [Getting started](#getting-started)
@@ -42,6 +46,22 @@ It is built for researchers, students and engineers who want to *see* how a netw
 - **Honest measurement.** Side effects are measured on held-out sentences, circuits are compared with random circuits of the same size, and every result says how many prompts it comes from.
 - **Experiment log.** Every change is recorded with its inputs and results, and can be downloaded as a Markdown report with library versions and GPU.
 - **Built-in guidance.** A 36-page spotlight tutorial that points at each part of the screen, plus chapter-by-chapter documentation.
+
+---
+
+## Screenshots
+
+| | |
+|:---:|:---:|
+| ![Layers of the XOR model after running the input 1, 0](docs/screenshots/xor_layers.png) | ![Every neuron and connection of the XOR model, with the value each neuron produced](docs/screenshots/xor_neurons.png) |
+| **Layers:** run an input and see how strongly each layer fired | **Neurons:** every neuron and weight; click a line to change it |
+| ![Tracer activations: one card per GPT-2 layer and a heatmap of neuron activations per token](docs/screenshots/tracer.png) | ![Attention flow and logit lens for the prompt The capital of France is](docs/screenshots/tracer_lens.png) |
+| **Tracer:** activations of every layer, per token | **Logit lens:** what each block of GPT-2 would predict ("France" appears at block 9) |
+| ![The XOR model as editable PyTorch code](docs/screenshots/code.png) | ![Three models joined in a graph, with an aggregator and the result of a run](docs/screenshots/graph.png) |
+| **Code:** the model as an editable `nn.Module`, with validation and rollback | **Graph:** wire models together and run them as one |
+
+![The spotlight tutorial pointing at the Layers button, with step-by-step instructions](docs/screenshots/tutorial.png)
+<p align="center"><sub>The built-in tutorial dims the screen and points at each control as it explains it.</sub></p>
 
 ---
 
@@ -330,6 +350,7 @@ ai-workbench/
 │       ├── tutorial.ts        # the spotlight walkthrough
 │       ├── docs.ts            # chapter documentation
 │       └── components/        # canvases, panes, tutorial, help
+├── docs/screenshots/          # images used in this README
 ├── verify_ui.py               # browser checks (Playwright)
 ├── .mcp.json                  # MCP setup for Claude Code
 └── workspace/                 # created at run time; not for version control
