@@ -7,9 +7,9 @@ os.environ["WB_WORKSPACE"] = TMP
 
 import torch
 from fastapi.testclient import TestClient
-from app.main import app, registry
+from app.main import API_TOKEN, app, registry
 
-c = TestClient(app, raise_server_exceptions=False)
+c = TestClient(app, raise_server_exceptions=False, headers={"X-Workbench-Token": API_TOKEN})
 X = torch.tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.]])
 
 
@@ -108,7 +108,7 @@ export_matches("f")
 # -------- former 500s --------
 load("h")
 src = c.get("/models/h/arch/code").json()["code"].replace("nn.Linear(2, 6)", "nn.Linear(2, 10)").replace("nn.Linear(6, 6)", "nn.Linear(10, 6)")
-assert post("/models/h/arch/apply", code=src)["status"] == "applied"
+r = post("/models/h/arch/apply", code=src); assert r["status"] == "applied", r
 post("/models/h/surgery/dormancy", status=400, layer="fc1", mode="active", indices=[8])
 post("/models/h/surgery/dormancy", layer="fc1", mode="soft_mute", indices=[8])
 post("/models/h/surgery/dormancy", layer="fc1", mode="active", indices=[8])
@@ -915,8 +915,139 @@ for mid, folder in (("zg", three["three_gpt2"]), ("zl", three["three_llama"])):
     new = t.active_model.get_input_embeddings().weight
     assert len(new) > len(old) and torch.allclose(new[len(old):], old.mean(0).expand(len(new) - len(old), -1), atol=1e-3)
 
+# -------- honest measurement (from the review) --------
+assert TestClient(app).get("/models").status_code == 401, "calls without the token are refused"
+assert TestClient(app).get("/health").status_code == 200
+
+s = load("hm", key=sharp["sharpgpt2"], source_type="huggingface", local_files_only=True)
+checks = c.get("/models/hm/checks").json()["prompts"]
+from app.engine.facts import CHECKS, CONTROLS
+assert checks == list(CHECKS) and not set(CHECKS) & set(CONTROLS), "check sentences are held out from the controls"
+post("/models/hm/checks", status=422, prompts=[])
+post("/models/hm/checks", prompts=["The capital of France is", "Hello world"])
+assert post("/models/hm/eval")["output_diff"]["n_prompts"] == 2, "impact is measured on every check sentence"
+
+said = post("/models/hm/blocks/fact", prompt="The capital of France is", answer="Hello", subject="France",
+            rewordings=["France capital is"])
+assert said["subject"] == "France" and said["neighbours"] and said["rewordings"], said
+assert not any(n["answer_after"] > max(0.1, 3 * n["answer_before"]) for n in said["neighbours"]), "no leak to other subjects"
+assert len(said["kept_subjects"]) == 26 and not {n["prompt"] for n in said["neighbours"]} & {
+    f"The capital of {k} is" for k in said["kept_subjects"]}, "subjects trained on are never the ones measured"
+post("/models/hm/undo")
+post("/models/hm/blocks/fact", status=400, prompt="The capital of France is", answer="Hello", subject="France",
+     train_on=["Its capital is"])
+assert post("/models/hm/blocks/fact", prompt="The capital of France is", answer="Hello", subject="France",
+            train_on=["France has the capital"])["after"] > 0
+assert [c["prompt"] for c in said["checks"]] == ["Hello world"], "the edited prompt is not its own check"
+from app.engine import llm
+assert said["block"] < len(llm.find_blocks(s.active_model)) - 1 and said["after"] > said["before"], (said["block"], said["before"], said["after"], said["steps"], len(llm.find_blocks(s.active_model)))
+post("/models/hm/undo")
+post("/models/hm/blocks/fact", status=400, prompt="The capital of France is", answer="Hello", subject="Spain")
+assert "No subject" in post("/models/hm/blocks/fact", prompt="The capital of France is", answer="Hello")["warnings"][0]
+post("/models/hm/undo")
+
+post("/models/hm/trace/patch", status=400, clean_prompt="The capital is", corrupted_prompt="The capital of France is")
+p = post("/models/hm/trace/patch", clean_prompt="The capital of France is", corrupted_prompt="The capital of Hello is",
+         clean_answer="Hello", corrupted_answer="world", pairs=[["Hello world is", "Hello capital is"]], positions="last")
+assert p["context"]["answers_from"] == "given" and p["pairs"]["n"] == 2 and p["positions"] == "last", p
+assert p["pairs"]["best_layer"]["layer"] != s.layer_names[-1], "the output layer is not ranked"
+assert p["neurons_tested"]["picked_by"] != "the first ones", p["neurons_tested"]
+
+before = {k: v.clone() for k, v in s.active_model.state_dict().items()}
+for ablation in ("zero", "mean"):
+    ci = post("/models/hm/trace/circuit", answer="Hello", ablation=ablation)
+    assert "random_baseline" in ci and ci["held_out"]["n"] == 1 and ci["ablation"] == ablation, ci
+task = post("/models/hm/trace/circuit", ablation="mean",
+            prompts=["The capital of Paris is", "France is", "The capital is", "Paris of France is", "Hello is"])
+assert task["n_prompts"] == 5 and task["held_out"] == {**task["held_out"], "n": 1, "kind": "held-out prompts of the task"}, task
+assert all(torch.equal(v, before[k]) for k, v in s.active_model.state_dict().items()), "circuit restores weights"
+sae = post("/models/hm/trace/sae", layer=s.layer_names[2])
+assert sae["latent_dim"] <= sae["train_samples"] and sae["warning"], sae
+
+lesson = post("/models/hm/blocks/teach", examples=["The capital of France is Hello"], steps=5,
+              test_examples=["Hello world is The capital"])
+assert lesson["test_loss_after"] is not None and lesson["held_out_kl"] is not None, lesson
+post("/models/hm/undo")
+
+# a change that fails part-way is rolled back
+from app.engine.architect import undoable
+w = s.active_model.lm_head.weight
+depth, keep_w = len(s.undo_stack), w.detach().clone()
+try:
+    with undoable(s):
+        s.active_model.lm_head.weight.data.add_(1.0)
+        raise ValueError("boom")
+except ValueError:
+    pass
+assert torch.equal(s.active_model.lm_head.weight, keep_w) and len(s.undo_stack) == depth, "failed change rolled back"
+
+# circuits on models past 500k weights (the sampled quantile used to crash)
+big = os.path.join(TMP, "biggpt2")
+PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(big)
+torch.manual_seed(0)
+GPT2LMHeadModel(GPT2Config(vocab_size=32, n_embd=128, n_layer=4, n_head=2, n_positions=64, eos_token_id=0,
+                           bos_token_id=0)).save_pretrained(big)
+load("bigc", key=big, source_type="huggingface", local_files_only=True)
+assert post("/models/bigc/trace/circuit")["total_edges"] > 500_000
+
+# merging warns when the weights cannot line up
+from app.engine.merger import check_merge_compatibility
+from app.models.toy import XORMLP
+twin = check_merge_compatibility({"a": registry.sessions["s"].active_model, "b": copy.deepcopy(registry.sessions["s"].active_model)})
+assert "same weights" in twin["warning"], twin
+torch.manual_seed(7)
+assert "separately trained" in check_merge_compatibility({"a": XORMLP(), "b": XORMLP()})["warning"]
+
+# unload, the experiment log, GPU memory in health
+assert c.delete("/models/bigc").status_code == 200 and "bigc" not in registry.sessions
+assert c.delete("/models/bigc").status_code == 404
+log = c.get("/experiments", params={"model_id": "hm"}).json()["experiments"]
+assert log and all(r["model_id"] == "hm" for r in log) and any(r["path"] == "/models/hm/blocks/fact" for r in log)
+assert "## " in c.get("/experiments/report").json()["markdown"]
+assert "gpu" in c.get("/health").json()
+
 load("nb")
 assert "Transformer" in c.get("/models/nb/blocks").text
+
+# a long job on one model does not hold up another; two jobs on one model still take turns
+import asyncio
+import httpx
+
+
+async def finish_order(slow_model: str, fast_model: str):
+    order = []
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                 headers={"X-Workbench-Token": API_TOKEN}, timeout=600) as ac:
+        async def slow():
+            r = await ac.post(f"/models/{slow_model}/blocks/teach", json={"examples": ["The capital of France is Hello"], "steps": 200})
+            assert r.status_code == 200, r.text
+            order.append("slow")
+
+        async def fast():
+            await asyncio.sleep(0.5)  # starts once the slow job holds its lock
+            r = await ac.post(f"/models/{fast_model}/infer", json={"values": [1, 0]} if fast_model == "lockb" else {"prompt": "Hello"})
+            assert r.status_code == 200, r.text
+            order.append("fast")
+        await asyncio.gather(slow(), fast())
+    return order
+
+
+# a full GPU gets a plain answer, and the change is rolled back
+def gpu_full(*_a, **_k):
+    s.active_model.get_input_embeddings().weight.data.zero_()  # half-done change, then the allocator fails
+    raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+
+kept_state = {k: v.clone() for k, v in s.active_model.state_dict().items()}
+real_change_fact, s.change_fact = s.change_fact, gpu_full
+full = c.post("/models/hm/blocks/fact", json={"prompt": "The capital of France is", "answer": "Hello"})
+s.change_fact = real_change_fact
+assert full.status_code == 503 and "unload a model" in full.json()["detail"], full.text
+assert all(torch.equal(v, kept_state[k]) for k, v in s.active_model.state_dict().items()), "rolled back after OOM"
+
+load("lockb")
+assert asyncio.run(finish_order("hm", "lockb")) == ["fast", "slow"], "other models stay free during a long job"
+assert asyncio.run(finish_order("hm", "hm")) == ["slow", "fast"], "requests on one model take turns"
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { api, type InferResponse, type Injection, type NeuronRef } from "../api";
 import { LineEditor, type ModelChange } from "./ArrowPanel";
 import type { Zoom0Response, Zoom2Response } from "../types";
+import { blockOf, describeLayer } from "../layerNames";
 
 const PER = 16; // neurons shown per column
 const COLS = 5; // ponytail: large models are paged 5 columns at a time, not drawn all at once
@@ -11,6 +12,9 @@ const ROW = 30;
 interface Column {
   key: string;
   title: string;
+  /** What these numbers are for, in plain words. */
+  plain: string;
+  about: string;
   kind: "input" | "hidden" | "output";
   size: number;
   /** Layer whose output neurons these are (none for a layer's incoming values). */
@@ -30,9 +34,14 @@ function columnsOf(z: Zoom0Response): Column[] {
   const cols: Column[] = [];
   const pictures = z.input_shape != null;
   z.nodes.forEach((n, i) => {
+    const what = describeLayer(n.id, i, z.nodes.length);
+    const block = blockOf(n.id);
+    const about = `${block === undefined ? "" : `Block ${block}. `}${what.about}`;
     if (i === 0 || z.nodes[i - 1].out_features !== n.in_features) {
       cols.push({
         key: `in:${n.id}`,
+        plain: i === 0 && !isText ? "What you give it" : `Into ${what.name}`,
+        about: i === 0 && !isText ? "The numbers you type or draw in “Try an input”." : `Values arriving at this layer. ${about}`,
         title: i === 0 && !isText ? (pictures ? (n.kind === "conv" ? "Input channels" : "Inputs per step") : "Inputs") : `into ${short(n.id)}`,
         kind: i === 0 && !isText ? "input" : "hidden",
         size: n.in_features,
@@ -42,6 +51,8 @@ function columnsOf(z: Zoom0Response): Column[] {
     const last = i === z.nodes.length - 1;
     cols.push({
       key: n.id,
+      plain: last && !isText ? "The answer" : what.name,
+      about,
       title: last ? `Outputs (${short(n.id)})` : short(n.id),
       kind: last ? "output" : "hidden",
       size: n.out_features,
@@ -95,7 +106,7 @@ export const NeuronView: React.FC<{
   const [mode, setMode] = useState<Injection["mode"]>("set");
 
   const x = (i: number) => 80 + i * GAP;
-  const y = (k: number) => 44 + k * ROW;
+  const y = (k: number) => 54 + k * ROW;
   const height = y(Math.max(1, ...cols.map(count)) - 1) + 30;
   const width = x(cols.length - 1) + 110;
 
@@ -133,6 +144,9 @@ export const NeuronView: React.FC<{
         <span><i className="key k-hidden" /> neuron</span>
         <span><i className="key k-output" /> output</span>
         <span>Hover a neuron to isolate it · click it to inject or read · click a line to change it</span>
+        <button className="btn btn-sm" onClick={() => window.dispatchEvent(new CustomEvent("wb-docs", { detail: "doc-reading" }))}>
+          What do the headings mean?
+        </button>
         {all.length > COLS && (
           <span className="row">
             <button className="btn btn-sm" disabled={from === 0} onClick={() => setFirst(Math.max(0, from - COLS + 1))}>← earlier</button>
@@ -140,7 +154,8 @@ export const NeuronView: React.FC<{
           </span>
         )}
       </div>
-      <div className="neuron-scroll">
+      {/* room for the panel, so it never hides the outputs (where "Read this neuron" shows its value) */}
+      <div className={`neuron-scroll ${neuron || picked ? "with-panel" : ""}`}>
         <div style={{ width, margin: "0 auto" }}>
           <svg className="wiring" width={width} height={height}>
             {cols.map((c, i) => {
@@ -176,7 +191,8 @@ export const NeuronView: React.FC<{
             })}
             {cols.map((c, i) => (
               <g key={c.key}>
-                <text className="col-title" x={x(i)} y={18} textAnchor="middle">{c.title} · {c.size}</text>
+                <text className="col-title" x={x(i)} y={14} textAnchor="middle">{c.plain}<title>{c.about}</title></text>
+                <text className="col-sub" x={x(i)} y={28} textAnchor="middle">{c.title} · {c.size}<title>{c.about}</title></text>
                 {Array.from({ length: count(c) }, (_, k) => {
                   const index = start(c) + k;
                   const v = valueAt(c, index);

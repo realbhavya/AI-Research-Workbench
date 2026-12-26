@@ -1,13 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   OnboardingTutorial,
   TUTORIAL_STORAGE_KEY,
   isTutorialAutoShownThisSession,
   isTutorialCompleted,
   markTutorialAutoShownThisSession,
+  forgetTutorialPage,
   setTutorialCompleted,
-  type TutorialStep,
 } from "./components/OnboardingTutorial";
+import { HelpCenter, type HelpView } from "./components/HelpCenter";
+import { TUTORIAL, type Tab, type TutorialStep } from "./tutorial";
 import { api, BUSY_EVENT } from "./api";
 import { CodeEditorPane } from "./components/CodeEditorPane";
 import { DiffLabPane } from "./components/DiffLabPane";
@@ -44,6 +46,7 @@ import type {
   EvalDiffResponse,
   GraphCascadeEvalResponse,
   GraphSnapshotInfo,
+  HealthResponse,
   LoadedModelSummary,
   ModelGraphDef,
   PrecisionMode,
@@ -58,7 +61,7 @@ import type {
 
 export default function App() {
   const [online, setOnline] = useState(false);
-  const [mode, setMode] = useState<"single" | "tracer" | "code" | "multi" | "bridge">("single");
+  const [mode, setMode] = useState<Tab>("single");
   const [wsLive, setWsLive] = useState(false);
   const [loadOpen, setLoadOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
@@ -79,12 +82,6 @@ export default function App() {
     () => !isTutorialCompleted()
   );
   const autoTourFiredRef = useRef(false);
-  const prevLayoutRef = useRef<{
-    leftOpen: boolean;
-    rightOpen: boolean;
-    dockOpen: boolean;
-    mode: "single" | "tracer" | "code" | "multi" | "bridge";
-  } | null>(null);
 
   // Sync completion preference across tabs
   useEffect(() => {
@@ -137,7 +134,6 @@ export default function App() {
       }
       autoTourFiredRef.current = true;
       markTutorialAutoShownThisSession();
-      prevLayoutRef.current = { leftOpen, rightOpen, dockOpen, mode };
       setTutorialOpen(true);
     }, 240);
     return () => window.clearTimeout(timer);
@@ -145,27 +141,29 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadOpen]);
 
-  const handleReplayTutorial = useCallback(() => {
-    setHelpOpen(false);
-    prevLayoutRef.current = { leftOpen, rightOpen, dockOpen, mode };
+  const [helpView, setHelpView] = useState<HelpView>(null);
+  const [tutorialRun, setTutorialRun] = useState(0);
+  const handleWalkthrough = useCallback(() => {
+    setHelpView(null);
     markTutorialAutoShownThisSession();
+    forgetTutorialPage();
+    setTutorialRun((n) => n + 1); // remounts the guide, so it starts over
     setTutorialOpen(true);
-  }, [leftOpen, rightOpen, dockOpen, mode]);
+  }, []);
 
-  const handleFinishTutorial = useCallback((dontShowAgain?: boolean) => {
+  // links elsewhere in the app can open the documentation at a section
+  useEffect(() => {
+    const onDocs = (e: Event) => setHelpView((e as CustomEvent<string>).detail);
+    window.addEventListener("wb-docs", onDocs);
+    return () => window.removeEventListener("wb-docs", onDocs);
+  }, []);
+
+  // Closing counts as seen: it opens by itself only once, unless asked to in the help menu.
+  const handleCloseTutorial = useCallback(() => {
     autoTourFiredRef.current = true;
-    markTutorialAutoShownThisSession();
-    if (typeof dontShowAgain === "boolean") {
-      setShowTourOnNextLaunch(!dontShowAgain);
-    }
+    setTutorialCompleted(true);
+    setShowTourOnNextLaunch(false);
     setTutorialOpen(false);
-    if (prevLayoutRef.current) {
-      setLeftOpen(prevLayoutRef.current.leftOpen);
-      setRightOpen(prevLayoutRef.current.rightOpen);
-      setDockOpen(prevLayoutRef.current.dockOpen);
-      setMode(prevLayoutRef.current.mode);
-      prevLayoutRef.current = null;
-    }
   }, []);
 
   const handleToggleShowTourNextLaunch = useCallback((showNext: boolean) => {
@@ -173,81 +171,31 @@ export default function App() {
     setShowTourOnNextLaunch(showNext);
   }, []);
 
-  const tutorialSteps = useMemo<TutorialStep[]>(
-    () => [
-      {
-        id: "welcome",
-        title: "Welcome to AI Workbench",
-        badge: "Quick Tour",
-        body: "Inspect neural weights, trace activations, edit PyTorch modules in sync, wire multi-model graphs, and run model merges—all locally.",
-        placement: "center",
-        offlineHint:
-          "Backend API is currently offline. You can finish this tour now and connect your local server when ready.",
-      },
-      {
-        id: "load",
-        title: "Load a Model First",
-        badge: "Primary Action",
-        selector: '[data-tour="load-btn"]',
-        placement: "bottom",
-        allowTargetClick: true,
-        body: "Click Load to spin up a built-in toy sandbox (XOR MLP, Modular Transformer, or Digit CNN) or import local .safetensors / .pt / Hugging Face weights.",
-        emptyHint:
-          "No model is loaded yet—starting with xor_mlp lets you test every pane in milliseconds.",
-        offlineHint:
-          "Start the FastAPI backend first so the model catalog can populate when you click Load.",
-        actionLabel: "Open Load Model",
-        onAction: () => {
-          handleFinishTutorial();
-          setLoadOpen(true);
-        },
-      },
-      {
-        id: "modes",
-        title: "Workspace Mode Switcher",
-        selector: '[data-tour="mode-switcher"]',
-        placement: "bottom",
-        body: "Switch between Model (semantic graph zoom), Tracer (activations & patching), Code (synced editor), Graph (multi-model canvas), and Bridge (merging & adapters).",
-      },
-      {
-        id: "sidebar",
-        title: "Palette, Branches & Presets",
-        selector: '[data-tour="left-sidebar"]',
-        placement: "right",
-        body: "Manage loaded models, Git-style delta branches, saved dormancy presets, and graph snapshots from the left rail.",
-      },
-      {
-        id: "canvas",
-        title: "Interactive Graph & Semantic Zoom",
-        selector: '[data-tour="canvas"]',
-        placement: "center",
-        body: "Zoom 0 shows the macro graph, Zoom 1 shows layer heatmaps, and Zoom 2 drills down into exact neuron/edge weights. Double-click any node to drill in.",
-        emptyHint:
-          "Empty canvas state: once you load a model, its layers appear here.",
-      },
-      {
-        id: "inspector",
-        title: "Inspector & Dormancy Surgery",
-        selector: '[data-tour="right-inspector"]',
-        placement: "left",
-        body: "Mutate weights and biases, apply Soft-Mute / Hard-Zero / Physical Slice, add skip connections, toggle precision, or run opt-in Suggest Dormant Candidates.",
-      },
-      {
-        id: "dock",
-        title: "Script, Diff Lab & Help",
-        selector: '[data-tour="bottom-dock"]',
-        placement: "top",
-        body: "Expand the bottom dock for the live Python surgery script, baseline-vs-edited Diff Lab, and Quick Eval. Open the ? Help menu anytime to replay this tour.",
-      },
-    ],
-    [handleFinishTutorial]
-  );
+  // which drawer the guide opened in a narrow window, so it can close it again
+  const tourDrawer = useRef<"left" | "right" | null>(null);
+  const handleTutorialPanel = useCallback((panel: "left" | "right" | null) => {
+    const narrowNow = window.matchMedia("(max-width: 1100px)").matches;
+    if (panel === "left") setLeftOpen(true);
+    if (panel === "right") setRightOpen(true);
+    if (!narrowNow) return;
+    if (panel) {
+      if (panel === "left") setRightOpen(false);
+      else setLeftOpen(false);
+      tourDrawer.current = panel;
+    } else if (tourDrawer.current) {
+      (tourDrawer.current === "left" ? setLeftOpen : setRightOpen)(false);
+      tourDrawer.current = null;
+    }
+  }, []);
 
   const handlePrepareTutorialStep = useCallback((step: TutorialStep) => {
-    if (step.id === "sidebar") setLeftOpen(true);
-    if (step.id === "canvas") setMode("single");
-    if (step.id === "inspector") setRightOpen(true);
-    if (step.id === "dock") setDockOpen(true);
+    if (step.tab) setMode(step.tab);
+    // narrow windows show one drawer at a time, over the canvas, so leave them to the user
+    if (!window.matchMedia("(max-width: 1100px)").matches) {
+      if (step.open === "left" || step.open === "sides") setLeftOpen(true);
+      if (step.open === "right" || step.open === "sides") setRightOpen(true);
+    }
+    if (step.open === "dock") setDockOpen(true);
   }, []);
 
   useEffect(() => {
@@ -278,6 +226,7 @@ export default function App() {
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [zoom, setZoom] = useState<0 | 1 | 2>(0);
   const [zoom0, setZoom0] = useState<Zoom0Response | null>(null);
+  const [gpu, setGpu] = useState<HealthResponse["gpu"]>(null);
   const [zoom1, setZoom1] = useState<Zoom1Response | null>(null);
   const [zoom2, setZoom2] = useState<Zoom2Response | null>(null);
   const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
@@ -302,7 +251,10 @@ export default function App() {
   const [cascadeDiff, setCascadeDiff] = useState<GraphCascadeEvalResponse | null>(null);
 
   // An eval result belongs to the model it ran on.
-  useEffect(() => setEvalDiff(null), [activeModelId]);
+  useEffect(() => {
+    setEvalDiff(null);
+    setSelectedCell(null);
+  }, [activeModelId]);
 
   const notify = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -342,6 +294,7 @@ export default function App() {
   };
 
   const refreshModels = useCallback(async () => {
+    api.health().then((h) => setGpu(h.gpu ?? null), () => undefined);
     const res = await api.listModels();
     setModels(res.models);
     if (!activeModelId && res.models.length > 0) {
@@ -426,9 +379,12 @@ export default function App() {
         if (!closed) setWsLive(false);
       };
       ws.onmessage = (msg) => {
-        const event = String(JSON.parse(msg.data).event);
+        const data = JSON.parse(msg.data);
+        const event = String(data.event);
         // These change the model; reads such as traces do not need a reload.
         if (/^(steering|arch|script|precision)_/.test(event)) live.current.refresh();
+        // An AI working through the MCP server: show the model it touched (or the one it just loaded).
+        if (event === "mcp_change") live.current.follow(data.model_id ?? null);
       };
     } catch {
       setWsLive(false);
@@ -637,12 +593,22 @@ export default function App() {
   };
 
   // Latest handlers for the long-lived keyboard and WebSocket listeners.
-  const live = useRef({ undo: handleUndo, refresh: () => {} });
+  const live = useRef({ undo: handleUndo, refresh: () => {}, follow: (_id: string | null) => {} });
   live.current = {
     undo: handleUndo,
     refresh: () => {
       refreshModels().catch(() => {});
       refreshActiveModel(activeModelId);
+    },
+    follow: (id) => {
+      refreshGraphs().catch(() => {});
+      api.listModels().then((res) => {
+        setModels(res.models);
+        const fresh = res.models.find((m) => !models.some((o) => o.model_id === m.model_id));
+        const target = id ?? fresh?.model_id ?? null;
+        if (target && target !== activeModelId) setActiveModelId(target);
+        else refreshActiveModel(activeModelId);
+      }).catch(() => {});
     },
   };
 
@@ -759,9 +725,10 @@ export default function App() {
             <span className={`status-dot ${wsLive ? "live" : ""}`} />
             {wsLive ? "WS Live" : "WS Idle"}
           </span>
-          <span className="status-pill" title="Backend API status">
+          <span className="status-pill api-pill" title={gpu ? `${gpu.name}: ${gpu.used_mb} of ${gpu.total_mb} MB in use, ${gpu.workbench_mb} MB by the workbench` : "Backend API status"}>
             <span className={`status-dot ${online ? "ok" : "err"}`} />
             {online ? "API" : "Offline"}
+            {online && gpu && <span className="dim">· GPU {(gpu.used_mb / 1024).toFixed(1)}/{(gpu.total_mb / 1024).toFixed(1)} GB</span>}
           </span>
           <span className="topbar-divider" />
           <button
@@ -779,6 +746,10 @@ export default function App() {
             title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
           >
             {theme === "dark" ? <SunIcon size={14} /> : <MoonIcon size={14} />}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => setHelpView("choose")}
+            title="Walkthrough and documentation">
+            Tutorial
           </button>
           <div className="help-menu-wrap" ref={helpMenuRef}>
             <button
@@ -798,9 +769,12 @@ export default function App() {
                   type="button"
                   className="btn btn-sm btn-primary"
                   role="menuitem"
-                  onClick={handleReplayTutorial}
+                  onClick={() => {
+                    setHelpOpen(false);
+                    setHelpView("choose");
+                  }}
                 >
-                  Replay Tutorial
+                  Tutorial &amp; documentation
                 </button>
                 <label className="tour-persist-label" style={{ padding: "2px 2px 0" }}>
                   <input
@@ -826,11 +800,7 @@ export default function App() {
                     <kbd className="help-kbd">Ctrl+Z</kbd>
                   </div>
                   <div className="help-shortcut-row">
-                    <span>Tour Next / Back</span>
-                    <kbd className="help-kbd">&larr; / &rarr;</kbd>
-                  </div>
-                  <div className="help-shortcut-row">
-                    <span>Skip tour / close menu</span>
+                    <span>Close menu or dialog</span>
                     <kbd className="help-kbd">Esc</kbd>
                   </div>
                 </div>
@@ -840,10 +810,7 @@ export default function App() {
           <button
             className="btn btn-primary btn-sm"
             data-tour="load-btn"
-            onClick={() => {
-              if (tutorialOpen) handleFinishTutorial();
-              setLoadOpen(true);
-            }}
+            onClick={() => setLoadOpen(true)}
           >
             <PlusIcon size={12} />
             Load
@@ -858,8 +825,39 @@ export default function App() {
           activeModelId={activeModelId}
           onSelectModel={(id) => {
             setActiveModelId(id);
-            setMode("single");
+            // Tracer and Code work on the selected model, so stay there; Graph and Bridge don't
+            setMode((m) => (m === "tracer" || m === "code" ? m : "single"));
             setZoom(0);
+            if (narrow) setLeftOpen(false); // the drawer covers the canvas; the model is chosen, so get out of the way
+          }}
+          onUnloadModel={async (id) => {
+            if (!window.confirm(`Unload ${id}? Changes not committed to a branch are lost.`)) return;
+            try {
+              await api.unloadModel(id);
+              const rest = models.filter((m) => m.model_id !== id);
+              setModels(rest);
+              if (activeModelId === id) {
+                setActiveModelId(rest[0]?.model_id ?? null);
+                if (!rest.length) setZoom0(null);
+              }
+              api.health().then((h) => setGpu(h.gpu ?? null), () => undefined);
+              notify(`Unloaded ${id}.`);
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), true);
+            }
+          }}
+          onExportLog={async () => {
+            try {
+              const { markdown, count } = await api.experimentReport();
+              const a = document.createElement("a");
+              a.href = URL.createObjectURL(new Blob([markdown], { type: "text/markdown" }));
+              a.download = "experiment-log.md";
+              a.click();
+              URL.revokeObjectURL(a.href);
+              notify(`Downloaded ${count} logged runs.`);
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), true);
+            }
           }}
           onOpenLoadModal={() => setLoadOpen(true)}
           activeBranch={activeBranch}
@@ -1141,13 +1139,16 @@ export default function App() {
         </div>
       )}
 
+      <HelpCenter view={helpView} onView={setHelpView} onWalkthrough={handleWalkthrough} />
+
       <OnboardingTutorial
+        key={tutorialRun}
         open={tutorialOpen}
-        steps={tutorialSteps}
-        hasModel={models.length > 0}
+        steps={TUTORIAL}
         online={online}
         onPrepareStep={handlePrepareTutorialStep}
-        onComplete={handleFinishTutorial}
+        onPanel={handleTutorialPanel}
+        onClose={handleCloseTutorial}
       />
     </div>
   );

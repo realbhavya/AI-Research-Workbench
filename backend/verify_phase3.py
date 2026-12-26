@@ -3,11 +3,11 @@ import io
 import zipfile
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import API_TOKEN, app
 
 
 def main() -> None:
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Workbench-Token": API_TOKEN})
 
     # 1. Load fresh xor_mlp
     r = client.post("/models/load", json={

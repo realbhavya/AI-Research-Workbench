@@ -2,6 +2,7 @@ import ast
 import copy
 import inspect
 import json
+import os
 import shutil
 import math
 import re
@@ -905,7 +906,8 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
 
 def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session._clear_hooks()
-    session.active_model = copy.deepcopy(snap["active_model"]).to(session.device).eval()
+    # every caller drops the snapshot afterwards, so use it directly: a copy would double the memory
+    session.active_model = snap["active_model"].to(session.device).eval()
     session.layer_names = list(snap["layer_names"])
     session.paired_next = copy.deepcopy(snap["paired_next"])
     session.orig_out_map = copy.deepcopy(snap["orig_out_map"])
@@ -1152,13 +1154,39 @@ def revert_architecture(session: ModelSession, to_base: bool = False) -> Dict[st
 
 # -------------------- Undo --------------------
 
+
+UNDO_BUDGET_BYTES = 2 * 1024**3  # GPT-2 small (~500 MB) keeps 4 steps when memory allows
+
+
+def _free_ram() -> int:
+    """Bytes of RAM free right now (a large number if it cannot be read)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+                    (n, ctypes.c_ulonglong) for n in ("total", "avail", "tpf", "apf", "tv", "av", "aev")]
+
+            st = _Status(dwLength=ctypes.sizeof(_Status))
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return int(st.avail)
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return 1 << 40
+
 @contextmanager
 def undoable(session: ModelSession) -> Iterator[None]:
-    """Records the state before a change, only if the change succeeds."""
+    """Records the state before a change. A change that fails part-way is rolled back."""
     snap = _snapshot_session_state(session)
-    yield
-    # Snapshots hold a full model copy, so large models keep just one step.
-    keep = 1 if sum(p.numel() for p in session.active_model.parameters()) > 50_000_000 else 10
+    try:
+        yield
+    except BaseException:
+        _restore_session_state(session, snap)
+        raise
+    # Snapshots hold a full model copy (in CPU memory), so keep as many as fit in the budget.
+    size = sum(p.numel() * p.element_size() for p in snap["active_model"].parameters())
+    keep = max(1, min(10, min(UNDO_BUDGET_BYTES, _free_ram() // 2) // max(1, size)))
     session.undo_stack.append(snap)
     del session.undo_stack[:-keep]
 

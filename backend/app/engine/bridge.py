@@ -46,7 +46,9 @@ def recommend_pair_strategies(
             "rationale": (
                 f"{compat['shared_keys']} shared tensors with matching shapes. "
                 "Zero inference overhead after merging."
+                + (f" Warning: {compat['warning']}" if compat.get("warning") else "")
             ),
+            "warning": compat.get("warning"),
             "recommended_params": {"method": "ties", "density": 0.2, "scaling": 1.0},
         })
 
@@ -82,6 +84,7 @@ def recommend_pair_strategies(
     return {
         "pair": [name_a, name_b],
         "merge_compatible": compat["compatible"],
+        "merge_warning": compat.get("warning"),
         "io_shapes": {
             name_a: {"in_dim": in_a, "out_dim": out_a, "vram_mb": vram_a},
             name_b: {"in_dim": in_b, "out_dim": out_b, "vram_mb": vram_b},

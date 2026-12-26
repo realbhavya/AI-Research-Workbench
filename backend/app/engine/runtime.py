@@ -335,6 +335,9 @@ class ModelSession:
         self.slices: List[Dict[str, Any]] = []          # shape changes, replayed in order
         self.parts: Dict[str, nn.Module] = {}           # their modules, by id
         self.teacher: Any = None                        # optimiser of the current training run
+        self.teacher_checks: List[Any] = []             # what the check sentences gave before that run
+        # Held-out sentences every measurement of an LLM uses; never trained on (see facts.CHECKS).
+        self.check_prompts: List[str] = list(facts.CHECKS)
         self.base_model, self.meta = self._load_base_model()
         self.base_model = self.base_model.to("cpu").eval()
         self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
@@ -1198,24 +1201,30 @@ class ModelSession:
         self.script_lines.append(f"session.widen_mlp({block}, {count})")
         return {"block": block, "added": count}
 
-    def change_fact(self, prompt: str, answer: str, block: Optional[int] = None) -> Dict[str, Any]:
+    def change_fact(self, prompt: str, answer: str, block: Optional[int] = None, subject: Optional[str] = None,
+                    rewordings: Optional[List[str]] = None, train_on: Optional[List[str]] = None) -> Dict[str, Any]:
         """Edits one MLP layer so `prompt` is answered with `answer`. Undoable, saved in branches."""
         blocks = llm.find_blocks(self.active_model)
-        block = len(blocks) // 2 if block is None else block
+        if block is None:  # with a subject, a later block's attention must carry the change to the answer
+            block = (len(blocks) - 1) // 2 if subject and subject.strip() else len(blocks) // 2
         if 0 <= block < len(blocks):
             down = llm.mlp_layers(self.active_model, blocks[block])[1]
             if down in self.precision_map:
                 raise ValueError(f"Set '{down}' back to FP32 first.")
-        result = facts.change(self.active_model, self.tokenizer, self.device, prompt, answer, block)
-        self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']})")
+        result = facts.change(self.active_model, self.tokenizer, self.device, prompt, answer, block,
+                              subject=subject, rewordings=rewordings or [], checks=self.check_prompts,
+                              train_on=train_on or [])
+        extra = ((f", subject={subject!r}" if subject else "") + (f", rewordings={list(rewordings)!r}" if rewordings else "")
+                 + (f", train_on={list(train_on)!r}" if train_on else ""))
+        self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']}{extra})")
         return result
 
     def teach(
         self, examples: List[str], steps: int = 20, target: str = "lora", resume: bool = False,
-        part: Optional[str] = None,
+        part: Optional[str] = None, test_examples: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Trains add-on weights (or the added parts) on example sentences; see teach.py."""
-        result = teach.train(self, examples, steps, target, resume, part)
+        result = teach.train(self, examples, steps, target, resume, part, test_examples or [])
         more = (", resume=True" if resume else "") + (f", part={part!r}" if part else "")
         if result["steps"] or target == "imitate":
             self.script_lines.append(f"session.teach({list(examples)!r}, steps={int(steps)}, target={target!r}{more})")
@@ -1447,17 +1456,17 @@ class ModelSession:
                 if self.meta["task"] in ("binary_classification", "multiclass_classification"):
                     self.active_model(self.meta["eval_inputs"].to(dev))
                 elif self.meta["task"] == "causal_lm":
-                    text = prompt or self.meta["default_prompt"]
-                    ids = self.tokenizer(text, return_tensors="pt")["input_ids"].to(dev)
-                    self.active_model(ids)
+                    for text in ([prompt] if prompt else self.check_prompts):
+                        ids = self.tokenizer(text, return_tensors="pt")["input_ids"].to(dev)
+                        self.active_model(ids)
         finally:
             h1.remove()
             h2.remove()
 
-        x = inp_act[0].movedim(kinds.neuron_axis(mod, inp_act[0]), -1)
-        y = out_act[0].movedim(kinds.neuron_axis(mod, out_act[0]), -1)
-        x = x.reshape(-1, x.shape[-1])
-        y = y.reshape(-1, y.shape[-1])
+        x = torch.cat([a.movedim(kinds.neuron_axis(mod, a), -1).reshape(-1, a.shape[kinds.neuron_axis(mod, a)])
+                       for a in inp_act])
+        y = torch.cat([a.movedim(kinds.neuron_axis(mod, a), -1).reshape(-1, a.shape[kinds.neuron_axis(mod, a)])
+                       for a in out_act])
         w = get_canonical_weight(mod).detach().cpu().float()
         mask = self.soft_masks.get(layer)
 
@@ -1490,6 +1499,7 @@ class ModelSession:
             "method": method,
             "read_only": True,
             "note": "Review candidates and apply manually via POST /surgery/dormancy only if desired.",
+            "measured_on": [prompt] if prompt else (self.check_prompts if self.meta["task"] == "causal_lm" else "all evaluation inputs"),
             "candidates": candidates,
         }
 
@@ -2049,6 +2059,12 @@ class SessionRegistry:
                 f"Model '{model_id}' is not loaded. Call POST /models/load first."
             )
         return self.sessions[model_id]
+
+    def unload(self, model_id: str) -> None:
+        self.get(model_id)
+        del self.sessions[model_id]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [

@@ -20,7 +20,7 @@ def main() -> None:
         main_mod.registry = tmp_reg
         main_mod.executor = tmp_exec
         try:
-            _run_checks(TestClient(main_mod.app))
+            _run_checks(TestClient(main_mod.app, headers={"X-Workbench-Token": main_mod.API_TOKEN}))
         finally:
             main_mod.store = orig_store
             main_mod.registry = orig_reg

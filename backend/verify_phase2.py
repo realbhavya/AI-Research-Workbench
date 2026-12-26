@@ -22,7 +22,7 @@ def main() -> None:
         main_mod.registry = reg
         main_mod.executor = exe
 
-        client = TestClient(main_mod.app)
+        client = TestClient(main_mod.app, headers={"X-Workbench-Token": main_mod.API_TOKEN})
 
         # 1. Load xor_mlp and mod_add_mlp
         r1 = client.post("/models/load", json={"model_key": "xor_mlp", "source_type": "builtin", "model_id": "xor_a"})
@@ -75,7 +75,8 @@ def main() -> None:
         sae = client.post("/models/mod_a/trace/sae", json={"layer": "fc1", "latent_mult": 2, "steps": 60, "top_k_features": 6})
         assert sae.status_code == 200, sae.text
         sj = sae.json()
-        assert sj["latent_dim"] == 32 and len(sj["features"]) == 6
+        # 32 asked for, but never more latents than training samples (else it memorises them)
+        assert sj["latent_dim"] == min(32, sj["train_samples"]) and len(sj["features"]) == min(6, sj["latent_dim"]), sj
 
         # 6. Automated circuit discovery (temporary faithfulness, weights restored)
         circ = client.post("/models/xor_a/trace/circuit", json={"keep_fraction": 0.4})

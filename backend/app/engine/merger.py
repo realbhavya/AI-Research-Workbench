@@ -82,6 +82,20 @@ def check_merge_compatibility(models: Dict[str, torch.nn.Module]) -> Dict[str, A
                 mismatched.append(f"{k} ({ref_name}:{tuple(ref_sd[k].shape)} vs {name}:{tuple(sd[k].shape)})")
 
     compatible = len(shared) > 0 and len(mismatched) == 0
+    # Same shapes is not enough: separately trained models order their neurons differently, so
+    # averaging them mixes unrelated neurons. Fine-tunes of one base stay close in weight space.
+    similarity, warning = None, None
+    if compatible:
+        keys = [k for k in shared if ref_sd[k].is_floating_point() and ref_sd[k].numel() > 1]
+        sims = [float(torch.nn.functional.cosine_similarity(
+                    ref_sd[k].float().reshape(1, -1), models[n].state_dict()[k].float().reshape(1, -1)).item())
+                for n in names[1:] for k in keys]
+        similarity = round(sum(sims) / len(sims), 4) if sims else None
+        if similarity is not None and similarity < 0.5:
+            warning = (f"These models look separately trained (weight similarity {similarity:.2f}): their neurons are "
+                       "not lined up, so averaging weights mixes unrelated neurons. Merge fine-tunes of one base model.")
+        elif similarity is not None and similarity > 0.9999:
+            warning = "These models have the same weights, so merging them changes nothing."
     return {
         "compatible": compatible,
         "reference_model": ref_name,
@@ -89,6 +103,8 @@ def check_merge_compatibility(models: Dict[str, torch.nn.Module]) -> Dict[str, A
         "shared_keys": len(shared),
         "total_ref_keys": len(ref_keys),
         "mismatched_keys": mismatched,
+        "weight_similarity": similarity,
+        "warning": warning,
     }
 
 
@@ -184,6 +200,8 @@ def merge_models(
     )
 
     report = {
+        "warning": compat.get("warning"),
+        "weight_similarity": compat.get("weight_similarity"),
         "method": method,
         "num_models": len(models),
         "weights": norm_w,

@@ -114,6 +114,8 @@ SHAPE_MODELS = {
     "lstm_recall": (LSTMRecall, _recall_sequences, [6, 1], 2, 0.03, 250),
     "gru_recall": (GRURecall, _recall_sequences, [6, 1], 2, 0.03, 250),
 }
+EVAL_NOTE = ("Scored on the training data, which here is every possible input: it shows what an edit "
+             "breaks, not how well the model generalises to new data.")
 TOY_KEYS = ("xor_mlp", "mod_add_mlp", *SHAPE_MODELS)
 
 
@@ -143,6 +145,7 @@ def build_toy_model(model_key: str) -> Tuple[nn.Module, Dict[str, Any]]:
             "eval_targets": targets,
             "sample_labels": ["[0, 0]", "[0, 1]", "[1, 0]", "[1, 1]"],
             "default_prompt": None,
+            "eval_note": EVAL_NOTE,
         }
         return model, meta
 
@@ -178,6 +181,7 @@ def build_toy_model(model_key: str) -> Tuple[nn.Module, Dict[str, Any]]:
             "eval_targets": targets,
             "sample_labels": labels,
             "default_prompt": None,
+            "eval_note": EVAL_NOTE,
         }
         return model, meta
 
@@ -202,6 +206,7 @@ def build_toy_model(model_key: str) -> Tuple[nn.Module, Dict[str, Any]]:
             "eval_targets": targets,
             "sample_labels": labels,
             "default_prompt": None,
+            "eval_note": EVAL_NOTE,
         }
 
     raise ValueError(f"Unknown built-in toy model: '{model_key}'.")

@@ -221,6 +221,7 @@ def run_eval_diff(
             "decision_flips": flips,
             "prob_mse_shift": round(mse_shift, 6),
             "samples": rows,
+            "eval_note": session.meta.get("eval_note", "Scored on the model's evaluation inputs."),
         }
 
     elif task == "multiclass_classification":
@@ -276,62 +277,62 @@ def run_eval_diff(
             "edited_accuracy": round(e_acc, 4),
             "decision_flips": flips,
             "top_drifted_samples": samples,
+            "eval_note": session.meta.get("eval_note", "Scored on the model's evaluation inputs."),
         }
 
     elif task == "causal_lm":
         tok = session.tokenizer
         text = prompt or session.meta["default_prompt"]
-        cache_key = f"{text}::{max_new_tokens}::{seed}"
-        # the original model only knows its own words
-        ids_cpu = session.base_tokenizer(text, return_tensors="pt")["input_ids"]
+        # one prompt is an anecdote: score on the held-out check sentences too
+        texts = list(dict.fromkeys([text, *session.check_prompts]))
 
-        if cache_key not in session._eval_base_cache:
+        def base_of(t: str, generate: bool) -> Dict[str, Any]:
+            key = f"{t}::{max_new_tokens if generate else 0}::{seed}"
+            if key not in session._eval_base_cache:
+                ids_cpu = session.base_tokenizer(t, return_tensors="pt")["input_ids"]  # the original only knows its own words
+                torch.manual_seed(seed)
+                out, acts = _capture_activations(session.base_model, session.layer_names,
+                                                 lambda: session.base_model(ids_cpu, labels=ids_cpu))
+                entry = {"logits": out.logits[0, -1].detach().cpu().float(), "loss": float(out.loss.item()), "acts": acts}
+                if generate:
+                    with torch.no_grad():
+                        gen = session.base_model.generate(ids_cpu, max_new_tokens=max_new_tokens, do_sample=False,
+                                                          pad_token_id=tok.pad_token_id)
+                    entry["text"] = tok.decode(gen[0], skip_special_tokens=True)
+                session._eval_base_cache[key] = entry
+            return session._eval_base_cache[key]
+
+        per_prompt, edit_acts, bc = [], {}, None
+        for n, t in enumerate(texts):
+            b = base_of(t, n == 0)
+            ids_dev = tok(t, return_tensors="pt")["input_ids"].to(dev)
             torch.manual_seed(seed)
-            b_out, b_acts = _capture_activations(
-                session.base_model,
-                session.layer_names,
-                lambda: session.base_model(ids_cpu, labels=ids_cpu),
-            )
-            torch.manual_seed(seed)
-            with torch.no_grad():
-                b_gen = session.base_model.generate(
-                    ids_cpu,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    pad_token_id=tok.pad_token_id,
-                )
-            b_ppl = float(math.exp(min(float(b_out.loss.item()), 20.0)))
-            session._eval_base_cache[cache_key] = {
-                "logits": b_out.logits[0, -1].detach().cpu().float(),
-                "ppl": b_ppl,
-                "text": tok.decode(b_gen[0], skip_special_tokens=True),
-                "acts": b_acts,
-            }
-        bc = session._eval_base_cache[cache_key]
+            if n == 0:
+                bc = b
+                out, edit_acts = _capture_activations(session.active_model, session.layer_names,
+                                                      lambda: session.active_model(ids_dev, labels=ids_dev))
+                with torch.no_grad():
+                    e_gen = session.active_model.generate(ids_dev, max_new_tokens=max_new_tokens, do_sample=False,
+                                                          pad_token_id=tok.pad_token_id)
+                e_text = tok.decode(e_gen[0], skip_special_tokens=True)
+            else:
+                with torch.no_grad():
+                    out = session.active_model(ids_dev, labels=ids_dev)
+            p_b = F.softmax(b["logits"], dim=-1)
+            p_e = F.softmax(out.logits[0, -1].detach().cpu().float(), dim=-1)
+            size = max(len(p_b), len(p_e))  # the vocabulary may have grown
+            p_b, p_e = F.pad(p_b, (0, size - len(p_b))), F.pad(p_e, (0, size - len(p_e)))
+            if n == 0:
+                bp, ep = p_b, p_e
+            per_prompt.append({"prompt": t, "kl": round(_kl_div(p_b, p_e), 6), "base_loss": b["loss"],
+                               "edited_loss": float(out.loss.item())})
 
-        ids_dev = tok(text, return_tensors="pt")["input_ids"].to(dev)
-        torch.manual_seed(seed)
-        edit_out, edit_acts = _capture_activations(
-            session.active_model,
-            session.layer_names,
-            lambda: session.active_model(ids_dev, labels=ids_dev),
-        )
-        torch.manual_seed(seed)
-        with torch.no_grad():
-            e_gen = session.active_model.generate(
-                ids_dev,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=tok.pad_token_id,
-            )
-
-        bp = F.softmax(bc["logits"], dim=-1)
-        ep = F.softmax(edit_out.logits[0, -1].detach().cpu().float(), dim=-1)
-        size = max(len(bp), len(ep))  # the vocabulary may have grown
-        bp, ep = F.pad(bp, (0, size - len(bp))), F.pad(ep, (0, size - len(ep)))
-        kl = _kl_div(bp, ep)
-        e_ppl = float(math.exp(min(float(edit_out.loss.item()), 20.0)))
-        e_text = tok.decode(e_gen[0], skip_special_tokens=True)
+        kls = torch.tensor([r["kl"] for r in per_prompt])
+        kl, kl_std = float(kls.mean()), float(kls.std()) if len(kls) > 1 else 0.0
+        # perplexity over all sentences together
+        b_ppl = float(math.exp(min(sum(r["base_loss"] for r in per_prompt) / len(per_prompt), 20.0)))
+        e_ppl = float(math.exp(min(sum(r["edited_loss"] for r in per_prompt) / len(per_prompt), 20.0)))
+        worst_prompt = max(per_prompt, key=lambda r: r["kl"])
 
         top_ids = torch.argsort((ep - bp).abs(), descending=True)[:10].tolist()
         token_shifts = [
@@ -345,16 +346,18 @@ def run_eval_diff(
             for tid in top_ids
         ]
         act_cos, worst = _activation_cosine_diff(session, bc["acts"], edit_acts)
-        ppl_delta = e_ppl - bc["ppl"]
+        ppl_delta = e_ppl - b_ppl
         summary = (
             f"Branch '{session.current_branch}': L2 delta={weight_diag['total_l2_delta']}, "
             f"params removed={weight_diag['params_removed']}. "
-            f"Next-token KL={kl:.4f}, perplexity {bc['ppl']:.2f} -> {e_ppl:.2f} ({ppl_delta:+.2f})."
+            f"Over {len(per_prompt)} sentences: next-token KL={kl:.4f} ± {kl_std:.4f}, "
+            f"perplexity {b_ppl:.2f} -> {e_ppl:.2f} ({ppl_delta:+.2f}). "
+            f"Most changed: {worst_prompt['prompt']!r} (KL {worst_prompt['kl']:.4f})."
         )
         if token_shifts:
             top = token_shifts[0]
             summary += (
-                f" Largest token shift: {repr(top['token'])} "
+                f" Largest token shift on {text!r}: {repr(top['token'])} "
                 f"{top['base_prob']*100:.1f}% -> {top['edited_prob']*100:.1f}%."
             )
         if worst and worst[1] < 0.9999:
@@ -363,10 +366,15 @@ def run_eval_diff(
         output_diff = {
             "task": task,
             "prompt": text,
+            "n_prompts": len(per_prompt),
             "next_token_kl": round(kl, 6),
-            "base_perplexity": round(bc["ppl"], 4),
+            "next_token_kl_std": round(kl_std, 6),
+            "base_perplexity": round(b_ppl, 4),
             "edited_perplexity": round(e_ppl, 4),
             "perplexity_delta": round(ppl_delta, 4),
+            "per_prompt": [{"prompt": r["prompt"], "kl": r["kl"],
+                            "base_perplexity": round(math.exp(min(r["base_loss"], 20.0)), 4),
+                            "edited_perplexity": round(math.exp(min(r["edited_loss"], 20.0)), 4)} for r in per_prompt],
             "base_output": bc["text"],
             "edited_output": e_text,
             "top_token_shifts": token_shifts,

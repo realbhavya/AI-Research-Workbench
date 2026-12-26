@@ -249,17 +249,37 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  changeFact: (modelId: string, prompt: string, answer: string) =>
+  changeFact: (modelId: string, prompt: string, answer: string, subject?: string, rewordings: string[] = [],
+    train_on: string[] = []) =>
     req<FactResult>(`/models/${encodeURIComponent(modelId)}/blocks/fact`, {
       method: "POST",
-      body: JSON.stringify({ prompt, answer }),
+      body: JSON.stringify({ prompt, answer, subject: subject || null, rewordings, train_on }),
     }),
 
+  /** Held-out sentences every measurement of a language model uses. */
+  getChecks: (modelId: string) => req<{ prompts: string[] }>(`/models/${encodeURIComponent(modelId)}/checks`),
+  setChecks: (modelId: string, prompts: string[]) =>
+    req<{ prompts: string[] }>(`/models/${encodeURIComponent(modelId)}/checks`, {
+      method: "POST",
+      body: JSON.stringify({ prompts }),
+    }),
+
+  unloadModel: (modelId: string) =>
+    req<{ status: string }>(`/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+
+  experimentReport: (modelId?: string) =>
+    req<{ markdown: string; count: number }>(
+      `/experiments/report${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ""}`
+    ),
+
   teach: (modelId: string, examples: string[], steps: number, target: "lora" | "parts" | "imitate", resume: boolean,
-    part?: string) =>
-    req<{ loss_before: number; loss_after: number; steps: number; learned: boolean; impact_diff?: EvalDiffResponse }>(
+    part?: string, test_examples: string[] = []) =>
+    req<{
+      loss_before: number; loss_after: number; steps: number; learned: boolean; impact_diff?: EvalDiffResponse;
+      test_loss_before?: number | null; test_loss_after?: number | null; held_out_kl?: number | null;
+    }>(
       `/models/${encodeURIComponent(modelId)}/blocks/teach`,
-      { method: "POST", body: JSON.stringify({ examples, steps, target, resume, part }) }
+      { method: "POST", body: JSON.stringify({ examples, steps, target, resume, part, test_examples }) }
     ),
 
   scanBlocks: (modelId: string, prompt: string, answer: string) =>
@@ -472,6 +492,10 @@ export const api = {
       corrupted_sample_idx?: number;
       sweep_all_layers?: boolean;
       max_neurons?: number;
+      clean_answer?: string;
+      corrupted_answer?: string;
+      pairs?: string[][];
+      positions?: "all" | "last";
     }
   ) =>
     req<ActivationPatchResponse>(
@@ -502,6 +526,7 @@ export const api = {
       l1_coef?: number;
       steps?: number;
       top_k_features?: number;
+      prompts?: string[];
     }
   ) =>
     req<SAEDecomposeResponse>(
@@ -511,7 +536,7 @@ export const api = {
 
   discoverCircuit: (
     modelId: string,
-    payload: { prompt?: string; keep_fraction?: number }
+    payload: { prompt?: string; keep_fraction?: number; answer?: string; ablation?: "zero" | "mean"; prompts?: string[] }
   ) =>
     req<CircuitDiscoverResponse>(
       `/models/${encodeURIComponent(modelId)}/trace/circuit`,
@@ -658,5 +683,20 @@ export interface FactResult {
   after: number;
   steps: number;
   controls: { prompt: string; was: string; now: string }[];
+  subject?: string | null;
+  checks?: { prompt: string; was: string; now: string; kl: number }[];
+  neighbours?: FactCheck[];
+  rewordings?: FactCheck[];
+  kept_subjects?: string[];
+  warnings?: string[];
   impact_diff?: EvalDiffResponse;
+}
+
+/** A sentence the edit never saw: its top word and the new answer's chance, before and after. */
+export interface FactCheck {
+  prompt: string;
+  was: string;
+  now: string;
+  answer_before: number;
+  answer_after: number;
 }

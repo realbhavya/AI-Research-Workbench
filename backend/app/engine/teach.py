@@ -24,22 +24,24 @@ MAX_EXAMPLE_TOKENS = 128
 COPIED = 0.02           # relative error at which a replacement counts as a copy
 
 
+@torch.backends.cudnn.flags(enabled=False)  # cuDNN can't train LSTM/GRU parts in eval mode
 def train(
-    session: Any, examples: List[str], steps: int, target: str, resume: bool, part: str = None
+    session: Any, examples: List[str], steps: int, target: str, resume: bool, part: str = None,
+    test_examples: List[str] = (),
 ) -> Dict[str, Any]:
     if not 1 <= int(steps) <= 200:
         raise ValueError("Train between 1 and 200 steps at a time.")
     if target not in ("lora", "parts", "imitate"):
         raise ValueError("target is 'lora', 'parts' or 'imitate'.")
     llm.find_blocks(session.active_model)  # refuses anything that isn't a Transformer
-    data = []
-    for text in examples:
+    data, tests = [], []
+    for text in list(examples) + list(test_examples):
         ids = session.tokenizer(text, return_tensors="pt")["input_ids"]
         limit = min(MAX_EXAMPLE_TOKENS, llm.context_length(session.active_model))
         if ids.shape[1] < 2 or ids.shape[1] > limit:
             raise ValueError(f"Each example needs 2 to {limit} tokens; '{text[:40]}' has {ids.shape[1]}.")
-        data.append(ids.to(session.device))
-    if not 1 <= len(data) <= 50:
+        (data if len(data) < len(examples) else tests).append(ids.to(session.device))
+    if not 1 <= len(data) <= 50 or len(tests) > 50:
         raise ValueError("Give between 1 and 50 examples, one sentence each.")
 
     if target == "imitate":
@@ -58,15 +60,16 @@ def train(
         ])
         usual = _usual(session)
         session.teacher = (chosen, [session.parts[i] for i in chosen], optimiser, usual)
+        session.teacher_checks = _usual(session, session.check_prompts)  # held out: never trained on
     params = [p for group in optimiser.param_groups for p in group["params"]]
 
     def loss_of(ids: torch.Tensor) -> torch.Tensor:
         logits = session.active_model(ids, use_cache=False).logits[0, :-1].float()
         return F.cross_entropy(logits, ids[0, 1:])
 
-    def average() -> float:
+    def average(rows=data) -> float:
         with torch.no_grad():
-            return sum(float(loss_of(ids)) for ids in data) / len(data)
+            return sum(float(loss_of(ids)) for ids in rows) / len(rows) if rows else None
 
     def drift(step: int) -> torch.Tensor:
         ids, then = usual[step % len(usual)]
@@ -74,6 +77,7 @@ def train(
         return (then.exp() * (then - now)).sum(-1).mean()
 
     before = now = average()
+    test_before = average(tests)
     done = 0
     for step in range(int(steps)):
         if now <= LEARNED:
@@ -90,7 +94,11 @@ def train(
         if spec["id"] in chosen:
             spec["trained"] = spec.get("trained", 0) + done
     now = average()
-    return {"loss_before": before, "loss_after": now, "steps": done, "learned": now <= LEARNED, "parts": chosen}
+    return {"loss_before": before, "loss_after": now, "steps": done, "learned": now <= LEARNED, "parts": chosen,
+            "test_loss_before": test_before, "test_loss_after": average(tests),
+            "held_out_kl": _drift_since(session, session.teacher_checks),
+            "note": "loss is on the training sentences (memorising); test_loss on sentences it never trained on "
+                    "(learning); held_out_kl is how much the check sentences changed since the run began."}
 
 
 def _imitate(session: Any, data: List[torch.Tensor], steps: int, resume: bool, part: str) -> Dict[str, Any]:
@@ -159,11 +167,21 @@ def _imitate(session: Any, data: List[torch.Tensor], steps: int, resume: bool, p
     return {"loss_before": before, "loss_after": now, "steps": done, "learned": now <= COPIED, "parts": [part]}
 
 
-def _usual(session: Any) -> List[Any]:
-    """What the model says now on the control sentences, which training should keep."""
+def _drift_since(session: Any, then: List[Any]) -> float:
+    """Mean KL of the next-word predictions on sentences measured earlier with _usual."""
+    if not then:
+        return None
+    with torch.no_grad():
+        kls = [float((p.exp() * (p - F.log_softmax(session.active_model(ids, use_cache=False).logits[0].float(), -1)))
+                     .sum(-1).mean()) for ids, p in then]
+    return round(max(0.0, sum(kls) / len(kls)), 6)
+
+
+def _usual(session: Any, texts=CONTROLS) -> List[Any]:
+    """What the model says now on these sentences (by default the controls training should keep)."""
     out = []
     with torch.no_grad():
-        for text in CONTROLS:
+        for text in texts:
             ids = session.tokenizer(text, return_tensors="pt")["input_ids"].to(session.device)
             if ids.shape[1]:
                 out.append((ids, F.log_softmax(session.active_model(ids, use_cache=False).logits[0].float(), -1)))

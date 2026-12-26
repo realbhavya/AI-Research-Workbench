@@ -151,6 +151,11 @@ class ActivationPatchRequest(BaseModel):
     neuron_indices: Optional[List[int]] = None
     sweep_all_layers: bool = True
     max_neurons: int = Field(32, ge=1, le=64)
+    clean_answer: Optional[str] = Field(None, max_length=100)      # e.g. "Paris": compare these two words,
+    corrupted_answer: Optional[str] = Field(None, max_length=100)  # e.g. "Warsaw", not the model's top guesses
+    # More [clean, corrupted] or [clean, corrupted, clean_answer, corrupted_answer] pairs: mean ± spread per layer
+    pairs: List[List[Optional[str]]] = Field(default_factory=list, max_length=20)
+    positions: Literal["all", "last"] = "all"  # "last": patch only the last word, where the answer is read off
 
 
 class ContrastiveScanRequest(BaseModel):
@@ -181,8 +186,9 @@ class SAEDecomposeRequest(BaseModel):
     prompt: Optional[str] = None
     latent_mult: int = Field(2, ge=1, le=8)
     l1_coef: float = Field(0.01, ge=0.0, le=1.0)
-    steps: int = Field(120, ge=20, le=400)
+    steps: int = Field(300, ge=20, le=1000)
     top_k_features: int = Field(12, ge=1, le=32)
+    prompts: List[str] = Field(default_factory=list, max_length=50)  # sentences to fit on; default: check sentences
 
 
 class CircuitDiscoverRequest(BaseModel):
@@ -191,6 +197,9 @@ class CircuitDiscoverRequest(BaseModel):
     keep_fraction: float = Field(0.35, ge=0.05, le=1.0)
     min_edges_per_layer: int = Field(2, ge=1, le=16)
     max_display_edges: int = Field(180, ge=10, le=500)
+    answer: Optional[str] = Field(None, max_length=100)  # the answer word to explain, instead of target_idx
+    ablation: Literal["zero", "mean"] = "zero"           # what removed edges become
+    prompts: List[str] = Field(default_factory=list, max_length=50)  # more prompts of the same task
 
 
 class CompareModelsRequest(BaseModel):
@@ -346,10 +355,18 @@ class WidenRequest(BaseModel):
     run_eval: bool = False
 
 
+class ChecksRequest(BaseModel):
+    """Held-out sentences that every measurement of a language model uses."""
+    prompts: List[str] = Field(..., min_length=1, max_length=50)
+
+
 class FactRequest(BaseModel):
     prompt: str = Field(..., max_length=1000)
     answer: str = Field(..., max_length=200)
     block: Optional[int] = None
+    subject: Optional[str] = Field(None, max_length=200)   # the edit keys on it; without one, on the last word
+    rewordings: List[str] = Field(default_factory=list, max_length=10)  # other phrasings that should change too
+    train_on: List[str] = Field(default_factory=list, max_length=10)    # more phrasings to train on (not measured)
     run_eval: bool = False
 
 
@@ -359,3 +376,4 @@ class TeachRequest(BaseModel):
     target: Literal["lora", "parts", "imitate"] = "lora"
     resume: bool = False
     part: Optional[str] = None
+    test_examples: List[str] = Field(default_factory=list, max_length=50)  # held out: never trained on

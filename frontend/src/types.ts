@@ -11,6 +11,7 @@ export interface HealthResponse {
   workspace: string;
   loaded_models: number;
   graphs: number;
+  gpu?: { name: string; used_mb: number; total_mb: number; workbench_mb: number } | null;
 }
 
 export interface CatalogModel {
@@ -524,6 +525,12 @@ export interface ActivationPatchResponse {
     delta_from_corrupt: number;
     recovery_ratio: number;
   }>;
+  neurons_tested?: { count: number; of: number; picked_by: string };
+  pairs?: {
+    n: number;
+    layers: Array<{ layer: string; mean_recovery: number; std_recovery: number }>;
+    best_layer: { layer: string; mean_recovery: number; std_recovery: number };
+  };
   summary: string;
 }
 
@@ -559,6 +566,10 @@ export interface SAEDecomposeResponse {
   steps: number;
   recon_mse: number;
   explained_variance: number;
+  held_out_explained_variance?: number | null;
+  train_samples?: number;
+  held_out_samples?: number;
+  warning?: string | null;
   avg_active_latents: number;
   loss_curve: Array<{ step: number; mse: number; l1: number }>;
   features: Array<{
@@ -596,6 +607,16 @@ export interface CircuitDiscoverResponse {
     kl_divergence?: number;
     weights_restored: boolean;
   };
+  random_baseline?: { prediction_match: number; mse: number; kl_divergence?: number };
+  held_out?: {
+    n: number;
+    kind?: string;
+    circuit: { prediction_match: number; kl_divergence?: number };
+    random: { prediction_match: number; kl_divergence?: number };
+  } | null;
+  ablation?: "zero" | "mean";
+  target?: string | null;
+  n_prompts?: number | null;
   summary: string;
 }
 

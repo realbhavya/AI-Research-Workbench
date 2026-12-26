@@ -69,6 +69,13 @@ export const TracerPane: React.FC<Props> = ({
   const [cleanSampleIdx, setCleanSampleIdx] = useState(1);
   const [corruptSampleIdx, setCorruptSampleIdx] = useState(0);
   const [patchRes, setPatchRes] = useState<ActivationPatchResponse | null>(null);
+  const [cleanAnswer, setCleanAnswer] = useState("Paris");
+  const [corruptAnswer, setCorruptAnswer] = useState("Warsaw");
+  const [morePairs, setMorePairs] = useState("");
+  const [lastOnly, setLastOnly] = useState(false);
+  const [circuitAnswer, setCircuitAnswer] = useState("");
+  const [ablation, setAblation] = useState<"zero" | "mean">("mean");
+  const [circuitPrompts, setCircuitPrompts] = useState("");
 
   // Contrastive & Steering
   const [targetText, setTargetText] = useState("Yes, definitely correct\nAbsolutely true statement");
@@ -80,7 +87,7 @@ export const TracerPane: React.FC<Props> = ({
 
   // SAE & Circuit
   const [latentMult, setLatentMult] = useState(2);
-  const [saeSteps, setSaeSteps] = useState(120);
+  const [saeSteps, setSaeSteps] = useState(300);
   const [saeRes, setSaeRes] = useState<SAEDecomposeResponse | null>(null);
   const [keepFrac, setKeepFrac] = useState(0.35);
   const [circuitRes, setCircuitRes] = useState<CircuitDiscoverResponse | null>(null);
@@ -142,6 +149,11 @@ export const TracerPane: React.FC<Props> = ({
         clean_sample_idx: !isLM ? cleanSampleIdx : undefined,
         corrupted_sample_idx: !isLM ? corruptSampleIdx : undefined,
         sweep_all_layers: true,
+        clean_answer: isLM && cleanAnswer.trim() ? cleanAnswer.trim() : undefined,
+        corrupted_answer: isLM && corruptAnswer.trim() ? corruptAnswer.trim() : undefined,
+        // one pair per line: clean | corrupted | clean answer | corrupted answer
+        pairs: isLM ? morePairs.split("\n").filter((l) => l.trim()).map((l) => l.split("|").map((x) => x.trim())) : undefined,
+        positions: isLM && lastOnly ? "last" : "all",
       });
       setPatchRes(res);
       notify(res.summary);
@@ -208,7 +220,7 @@ export const TracerPane: React.FC<Props> = ({
         top_k_features: 12,
       });
       setSaeRes(res);
-      notify(`Micro-SAE trained: explained variance ${(res.explained_variance * 100).toFixed(1)}%.`);
+      notify(res.warning ?? `Micro-SAE trained: explained variance ${(res.explained_variance * 100).toFixed(1)}%.`, !!res.warning);
     });
 
   const handleCircuit = () =>
@@ -217,6 +229,9 @@ export const TracerPane: React.FC<Props> = ({
       const res = await api.discoverCircuit(modelId, {
         prompt: prompt.trim() || undefined,
         keep_fraction: keepFrac,
+        answer: circuitAnswer.trim() || undefined,
+        ablation,
+        prompts: circuitPrompts.split("\n").map((l) => l.trim()).filter(Boolean),
       });
       setCircuitRes(res);
       notify(res.summary);
@@ -613,6 +628,31 @@ export const TracerPane: React.FC<Props> = ({
                       <label className="field-label">Corrupted Prompt</label>
                       <input className="input mono" value={corruptPrompt} onChange={(e) => setCorruptPrompt(e.target.value)} />
                     </div>
+                    <div>
+                      <label className="field-label">Clean answer</label>
+                      <input className="input mono" aria-label="Clean answer" value={cleanAnswer} placeholder="e.g. Paris"
+                        onChange={(e) => setCleanAnswer(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className="field-label">Corrupted answer</label>
+                      <input className="input mono" aria-label="Corrupted answer" value={corruptAnswer} placeholder="e.g. Warsaw"
+                        onChange={(e) => setCorruptAnswer(e.target.value)} />
+                    </div>
+                    <div style={{ gridColumn: "1 / -1" }}>
+                      <label className="field-label">More pairs (one per line: clean | corrupted | clean answer | corrupted answer)</label>
+                      <textarea className="input mono" rows={2} aria-label="More pairs" value={morePairs}
+                        placeholder="The capital of Spain is | The capital of Italy is | Madrid | Rome"
+                        onChange={(e) => setMorePairs(e.target.value)} />
+                      <div className="dim">
+                        Both prompts of a pair need the same number of tokens: swap one word for one word. Several pairs
+                        give each layer's average and spread, not one anecdote.
+                      </div>
+                      <label className="row dim" style={{ cursor: "pointer" }}>
+                        <input type="checkbox" checked={lastOnly} onChange={(e) => setLastOnly(e.target.checked)} />
+                        Patch the last word only (shows where the answer forms; patching every word lets early layers
+                        carry the swapped word itself)
+                      </label>
+                    </div>
                   </div>
                 ) : (
                   <div className="tracer-split">
@@ -638,6 +678,13 @@ export const TracerPane: React.FC<Props> = ({
                 <>
                   <div className="card">
                     <div style={{ fontWeight: 500 }}>{patchRes.summary}</div>
+                    {patchRes.pairs && (
+                      <div className="dim">
+                        Average over {patchRes.pairs.n} pairs, best layer {patchRes.pairs.best_layer.layer}:{" "}
+                        {(patchRes.pairs.best_layer.mean_recovery * 100).toFixed(1)}% ±{" "}
+                        {(patchRes.pairs.best_layer.std_recovery * 100).toFixed(1)}%. The bars below are the first pair.
+                      </div>
+                    )}
                     <div className="card-title"><span>Layer Recovery Ratio</span></div>
                     {patchRes.layer_sweep.map((ls) => {
                       const pct = Math.max(0, Math.min(100, Math.abs(ls.recovery_ratio) * 100));
@@ -785,8 +832,13 @@ export const TracerPane: React.FC<Props> = ({
                 {saeRes && (
                   <>
                     <div className="mono dim">
-                      Latents: {saeRes.latent_dim} | EV: {(saeRes.explained_variance * 100).toFixed(1)}% | Avg L0: {saeRes.avg_active_latents} | MSE: {saeRes.recon_mse}
+                      Latents: {saeRes.latent_dim} | Samples: {saeRes.train_samples ?? saeRes.num_samples} | EV:{" "}
+                      {(saeRes.explained_variance * 100).toFixed(1)}%
+                      {saeRes.held_out_explained_variance != null &&
+                        ` (on ${saeRes.held_out_samples} held-out: ${(saeRes.held_out_explained_variance * 100).toFixed(1)}%)`}
+                      {" "}| Avg L0: {saeRes.avg_active_latents} | MSE: {saeRes.recon_mse}
                     </div>
+                    {saeRes.warning && <div className="warn-text">{saeRes.warning}</div>}
                     <table className="data-table">
                       <thead><tr><th>Feat</th><th>Mean</th><th>Fire%</th><th>Top Inputs</th></tr></thead>
                       <tbody>
@@ -809,11 +861,35 @@ export const TracerPane: React.FC<Props> = ({
                 <div className="row-wrap">
                   <label className="dim">Keep {(keepFrac * 100).toFixed(0)}%</label>
                   <input type="range" min={0.1} max={1.0} step={0.05} value={keepFrac} onChange={(e) => setKeepFrac(Number(e.target.value))} style={{ width: 120 }} />
+                  {isLM && (
+                    <input className="input mono" style={{ width: 110 }} aria-label="Circuit answer" placeholder="answer word"
+                      title="The answer to explain; empty: the model's top guess" value={circuitAnswer}
+                      onChange={(e) => setCircuitAnswer(e.target.value)} />
+                  )}
+                  <select className="select" style={{ width: 150 }} aria-label="Removed edges become" value={ablation}
+                    title="What removed edges become. Zero puts the model on inputs it never saw; the average is gentler."
+                    onChange={(e) => setAblation(e.target.value as "zero" | "mean")}>
+                    <option value="mean">removed → average</option>
+                    <option value="zero">removed → zero</option>
+                  </select>
                   <button className="btn btn-primary" disabled={busy} onClick={handleCircuit}>Discover Circuit</button>
                 </div>
+                {isLM && (
+                  <>
+                    <label className="field-label">
+                      More prompts of the same task, one per line. The circuit is scored over all of them; every 4th is
+                      held out to test it on prompts it never saw. One prompt finds what fits that sentence only.
+                    </label>
+                    <textarea className="input mono" rows={3} aria-label="Circuit prompts" value={circuitPrompts}
+                      placeholder={"The Colosseum is located in the city of\nBig Ben is located in the city of"}
+                      onChange={(e) => setCircuitPrompts(e.target.value)} />
+                  </>
+                )}
                 {circuitRes && (
                   <>
-                    <div className="dim">{circuitRes.summary}</div>
+                    <div className={circuitRes.random_baseline && circuitRes.summary.includes("NOT beat") ? "warn-text" : "dim"}>
+                      {circuitRes.summary}
+                    </div>
                     <table className="data-table">
                       <thead><tr><th>Layer</th><th>Kept / Total</th><th>Ratio</th></tr></thead>
                       <tbody>

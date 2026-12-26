@@ -263,8 +263,10 @@ export const BridgePane: React.FC<BridgePaneProps> = ({
       setMergeResult(data);
       onMerged?.();
       setStatus(
-        `Merged '${data.output_model_id ?? outId}' (${data.param_count?.toLocaleString?.() ?? data.param_count} params · L2 delta ${data.report?.total_l2_delta_from_ref ?? "—"}).`
+        `Merged '${data.output_model_id ?? outId}' (${data.param_count?.toLocaleString?.() ?? data.param_count} params · L2 delta ${data.report?.total_l2_delta_from_ref ?? "—"}).` +
+          (data.report?.warning ? ` Warning: ${data.report.warning}` : "")
       );
+      if (data.report?.warning) setIsErr(true);
     } catch (err) {
       setIsErr(true);
       setStatus(err instanceof Error ? err.message : String(err));

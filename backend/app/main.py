@@ -1,12 +1,21 @@
+import json
 import os
+import platform
+import re
+import secrets
+import time
+from collections import defaultdict
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Optional
 
 import anyio
-from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+import torch
+from fastapi import FastAPI, HTTPException, Query, Response, Security, WebSocket, WebSocketDisconnect
+from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from app.engine.architect import (
     apply_architecture_code,
@@ -37,6 +46,7 @@ from app.engine.tracer import (
 )
 from app.schemas import (
     AddPartRequest,
+    ChecksRequest,
     BlockRequest, LayoutRequest, ResizeRequest,
     TeachRequest,
     FactRequest,
@@ -86,18 +96,37 @@ store = WorkspaceStore(WORKSPACE_DIR)
 registry = SessionRegistry(store)
 executor = MultiModelExecutor(registry, store)
 
+def _load_token() -> str:
+    """The API's access token: WB_TOKEN, else a random one kept in the workspace (created once)."""
+    if os.environ.get("WB_TOKEN"):
+        return os.environ["WB_TOKEN"]
+    path = WORKSPACE_DIR / ".token"
+    if not path.exists():
+        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(secrets.token_urlsafe(24), encoding="utf-8")
+    return path.read_text(encoding="utf-8").strip()
+
+
+API_TOKEN = _load_token()
+TOKEN_HEADER = "x-workbench-token"
+# Readable without the token: Swagger itself, and /health so clients can find the app.
+OPEN_PATHS = {"/", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/health", "/favicon.ico"}
+
 app = FastAPI(
     title="Local White-Box AI Workbench API (Phase 3 — Synced Code Editor & Export)",
     version="0.4.0",
+    # Declares the token so Swagger shows an Authorize button; _OriginGuard enforces it.
+    dependencies=[Security(APIKeyHeader(name="X-Workbench-Token", auto_error=False))],
 )
 # The UI dev server, plus this server itself (Swagger at /docs).
 ALLOWED_ORIGINS = [f"http://{h}:{p}" for h in ("localhost", "127.0.0.1") for p in (5173, 8000)]
 
 
 class _OriginGuard:
-    """Refuses HTTP and WebSocket calls made by pages from other origins.
+    """Refuses HTTP and WebSocket calls made by pages from other origins, or without the token.
 
-    CORS alone is not enough: it does not cover WebSockets or "simple" requests.
+    CORS alone is not enough: it does not cover WebSockets or "simple" requests. The token stops
+    other programs on this computer from driving the workbench (it can run code).
     """
 
     def __init__(self, app):
@@ -112,18 +141,21 @@ class _OriginGuard:
                 else:
                     await Response("Origin not allowed", status_code=403)(scope, receive, send)
                 return
+            given = dict(scope["headers"]).get(TOKEN_HEADER.encode(), b"").decode("latin-1")
+            if scope["type"] == "websocket" and not given:
+                q = dict(p.split("=", 1) for p in scope.get("query_string", b"").decode().split("&") if "=" in p)
+                given = q.get("token", "")
+            needs = scope["type"] == "websocket" or (scope["path"] not in OPEN_PATHS and scope.get("method") != "OPTIONS")
+            if needs and not secrets.compare_digest(given, API_TOKEN):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    await Response(f"Missing or wrong X-Workbench-Token header; the token is in {WORKSPACE_DIR / '.token'}.",
+                                   status_code=401)(scope, receive, send)
+                return
         await self.app(scope, receive, send)
 
 
-app.add_middleware(_OriginGuard)
-# Blocks DNS rebinding, where a foreign hostname is pointed at 127.0.0.1.
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 
 @app.get("/", include_in_schema=False)
@@ -138,11 +170,17 @@ def favicon():
 
 @app.get("/health")
 def health():
+    gpu = None
+    if torch.cuda.is_available():
+        free, total = torch.cuda.mem_get_info()
+        gpu = {"name": torch.cuda.get_device_name(0), "used_mb": round((total - free) / 2**20),
+               "total_mb": round(total / 2**20), "workbench_mb": round(torch.cuda.memory_allocated() / 2**20)}
     return {
         "status": "ok",
         "workspace": str(WORKSPACE_DIR),
         "loaded_models": len(registry.sessions),
         "graphs": len(executor.graphs),
+        "gpu": gpu,
     }
 
 
@@ -225,6 +263,60 @@ def load_model(req: LoadModelRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.delete("/models/{model_id}")
+def unload_model(model_id: str):
+    """Frees a model's memory (GPU and CPU). Its saved branches stay on disk."""
+    try:
+        registry.unload(model_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"status": "unloaded", "model_id": model_id, "loaded_models": len(registry.sessions)}
+
+
+@app.get("/models/{model_id}/checks")
+def get_checks(model_id: str):
+    """The held-out sentences every measurement of a language model uses (impact, fact edits, training, ...)."""
+    try:
+        return {"prompts": registry.get(model_id).check_prompts}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/models/{model_id}/checks")
+def set_checks(model_id: str, req: ChecksRequest):
+    prompts = [p.strip() for p in req.prompts if p.strip()]
+    if not prompts or any(len(p) > 500 for p in prompts):
+        raise HTTPException(status_code=400, detail="Give 1 to 50 sentences of up to 500 characters.")
+    try:
+        registry.get(model_id).check_prompts = prompts
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"prompts": prompts}
+
+
+@app.get("/experiments")
+def list_experiments(model_id: Optional[str] = None, limit: int = Query(200, ge=1, le=2000)):
+    """Every run and change, with its full request, so it can be repeated."""
+    return {"experiments": store.list_experiments(model_id, limit)}
+
+
+@app.get("/experiments/report")
+def experiment_report(model_id: Optional[str] = None, limit: int = Query(500, ge=1, le=2000)):
+    """The experiment log as Markdown, with the software versions, to share or repeat."""
+    import transformers
+
+    rows = store.list_experiments(model_id, limit)
+    gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
+    lines = [f"# Experiment log{f' for {model_id}' if model_id else ''}", "",
+             f"Python {platform.python_version()}, torch {torch.__version__}, transformers {transformers.__version__}, "
+             f"GPU: {gpu}. Each entry is the exact request; send it again to repeat it.", ""]
+    for r in rows:
+        lines += [f"## {r['id']}. {r['method']} {r['path']}", "",
+                  f"{r['created_at']} · by {r['client']} · HTTP {r['status']} · {r['seconds']} s", "",
+                  "Request:", "```json", r["request"] or "{}", "```", "Result (start):", "```json", r["response"] or "", "```", ""]
+    return {"markdown": "\n".join(lines), "count": len(rows)}
+
+
 @app.get("/models/{model_id}/graph")
 def get_model_graph(
     model_id: str,
@@ -286,6 +378,15 @@ def set_block(model_id: str, req: BlockRequest):
                          lambda s: s.set_block(**req.model_dump(exclude={"run_eval"})))
 
 
+@app.exception_handler(torch.cuda.OutOfMemoryError)
+async def _gpu_full(_request, _exc):
+    """Two big jobs at once can fill the GPU: say so plainly. Undoable changes were already rolled back."""
+    torch.cuda.empty_cache()
+    return JSONResponse(status_code=503, content={"detail": (
+        "The GPU ran out of memory, probably because another job is using it. Changes that can be undone "
+        "were rolled back. Wait for the other job to finish, or unload a model, then try again.")})
+
+
 def _block_change(model_id: str, run_eval: bool, change):
     try:
         session = registry.get(model_id)
@@ -331,13 +432,13 @@ def widen_mlp(model_id: str, req: WidenRequest):
 
 @app.post("/models/{model_id}/blocks/fact")
 def change_fact(model_id: str, req: FactRequest):
-    return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block))
+    return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block, req.subject, req.rewordings, req.train_on))
 
 
 @app.post("/models/{model_id}/blocks/teach")
 def teach_model(model_id: str, req: TeachRequest):
     def run(s):
-        return s.teach(req.examples, req.steps, req.target, req.resume, req.part)
+        return s.teach(req.examples, req.steps, req.target, req.resume, req.part, req.test_examples)
 
     if not req.resume:
         return _block_change(model_id, False, run)
@@ -695,6 +796,65 @@ def _notify_sync(event: dict) -> None:
         pass  # called outside a request thread
 
 
+# One request at a time: some jobs (circuits, fact edits, training) change the live model for a
+# moment, so a request running alongside could read a half-changed model.
+# A request under /models/{id}/ locks only that model, so a long job on one model leaves the others free.
+# Anything else (load, graphs, bridge, compare) may touch several models: it takes _whole_app and then
+# every model's lock, always in the same order, so the two kinds never deadlock.
+_model_locks: dict = defaultdict(anyio.Lock)
+_whole_app = anyio.Lock()
+
+
+def _own_model(path: str):
+    m = re.match(r"/models/([^/]+)", path)
+    return m.group(1) if m and m.group(1) not in ("load", "catalog") else None
+UNLOCKED = re.compile(r"^/(health|models|models/catalog|experiments.*|hf/.*|docs.*|openapi\.json|redoc|favicon\.ico)?$")
+
+
+@app.middleware("http")
+async def _gate(request, call_next):
+    """Serialises model work, records every run in the experiment log, and tells the UI about AI changes."""
+    path = request.url.path
+    if UNLOCKED.match(path) or request.method == "OPTIONS":
+        return await call_next(request)
+    records = request.method not in ("GET", "HEAD")
+    body = await request.body() if records else b""
+    started = time.perf_counter()
+    async with AsyncExitStack() as held:
+        own = _own_model(path)
+        if own is None:
+            await held.enter_async_context(_whole_app)
+        for name in [own] if own else sorted(set(registry.sessions) | set(_model_locks)):
+            await held.enter_async_context(_model_locks[name])
+        response = await call_next(request)
+        data = b"".join([chunk async for chunk in response.body_iterator])
+    if not records:
+        return Response(data, status_code=response.status_code, headers=dict(response.headers))
+    m = re.match(r"/models/([^/]+)/", path)
+    model_id = m and m.group(1)
+    if model_id is None and path == "/models/load" and response.status_code < 400:
+        model_id = json.loads(data).get("model_id")
+    client = request.headers.get("x-workbench-client", "ui")
+    await anyio.to_thread.run_sync(lambda: store.log_experiment(
+        client, request.method, path, model_id, response.status_code, time.perf_counter() - started,
+        body.decode("utf-8", "replace")[:100_000], data.decode("utf-8", "replace")[:4000]))
+    if client == "mcp" and response.status_code < 400:
+        await live_hub.broadcast({"event": "mcp_change", "model_id": m and m.group(1)})
+    return Response(data, status_code=response.status_code, headers=dict(response.headers))
+
+
+# Added after _gate, so they run first: refused requests never take the lock or reach the log.
+app.add_middleware(_OriginGuard)
+# Blocks DNS rebinding, where a foreign hostname is pointed at 127.0.0.1.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 @app.websocket("/ws/live")
 async def ws_live(ws: WebSocket):
     await live_hub.connect(ws)
@@ -801,6 +961,10 @@ def trace_patch(model_id: str, req: ActivationPatchRequest):
             neuron_indices=req.neuron_indices,
             sweep_all_layers=req.sweep_all_layers,
             max_neurons=req.max_neurons,
+            clean_answer=req.clean_answer,
+            corrupted_answer=req.corrupted_answer,
+            pairs=req.pairs,
+            positions=req.positions,
         )
         _notify_sync({"event": "patch_completed", "model_id": model_id, "layer": res["target_layer"]})
         return res
@@ -837,6 +1001,7 @@ def trace_sae(model_id: str, req: SAEDecomposeRequest):
             l1_coef=req.l1_coef,
             steps=req.steps,
             top_k_features=req.top_k_features,
+            prompts=req.prompts,
         )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -853,6 +1018,9 @@ def trace_circuit(model_id: str, req: CircuitDiscoverRequest):
             keep_fraction=req.keep_fraction,
             min_edges_per_layer=req.min_edges_per_layer,
             max_display_edges=req.max_display_edges,
+            answer=req.answer,
+            ablation=req.ablation,
+            prompts=req.prompts,
         )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))

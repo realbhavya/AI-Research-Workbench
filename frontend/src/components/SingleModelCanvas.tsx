@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { blockOf, describeLayer } from "../layerNames";
 import ReactFlow, {
   Background,
   Controls,
@@ -78,7 +79,7 @@ function layoutLayers(ids: string[]): { x: number; y: number }[] {
       row += 1;
       col = 0;
     }
-    return { x: 80 + col++ * 290, y: 90 + row * 190 };
+    return { x: 80 + col++ * 290, y: 90 + row * 210 };
   });
 }
 
@@ -489,6 +490,8 @@ export const SingleModelCanvas: React.FC<Props> = ({
     const nodes: Node[] = zoom0.nodes.map((n, idx) => {
       const isSel = selectedLayer === n.id;
       const act = infer?.layers[n.id];
+      const plain = describeLayer(n.id, idx, zoom0.nodes.length);
+      const block = blockOf(n.id);
       return {
         id: n.id,
         type: "wf",
@@ -503,15 +506,18 @@ export const SingleModelCanvas: React.FC<Props> = ({
                 {n.inserted && <span className="badge green" title="Added on an arrow. Click a neighbouring arrow to remove it.">added</span>}
               </div>
               <div className="wf-node-body">
-                <div className="dim mono" title="Inputs → neurons in this layer">
-                  {n.in_features} → {n.out_features}
+                <strong className="wf-node-plain" title={plain.about}>
+                  {block === undefined ? "" : `Block ${block} · `}{plain.name}
+                </strong>
+                <div className="dim mono" title="Numbers coming in → neurons in this layer">
+                  {n.in_features} in → {n.out_features} neurons
                   {n.is_sliced ? ` (base ${n.base_out_features})` : ""}
                 </div>
                 <div className="dim" title="Learned numbers in this layer, and the share that are exactly zero">
-                  {n.param_count.toLocaleString()} params · {(n.sparsity * 100).toFixed(1)}% zero
+                  {n.param_count.toLocaleString()} learned numbers · {(n.sparsity * 100).toFixed(1)}% zero
                 </div>
                 <div className="row-wrap" style={{ marginTop: 2 }}>
-                  <span className="badge green" title="Neurons currently switched on">{n.active_neurons} act</span>
+                  <span className="badge green" title="Neurons currently switched on">{n.active_neurons} on</span>
                   {n.soft_muted_neurons > 0 && (
                     <span className="badge amber" title="Neurons muted by a reversible mask">{n.soft_muted_neurons} soft</span>
                   )}

@@ -93,6 +93,18 @@ class WorkspaceStore:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (graph_id, snapshot_name)
                 );
+                CREATE TABLE IF NOT EXISTS experiments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    client TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    model_id TEXT,
+                    status INTEGER NOT NULL,
+                    seconds REAL NOT NULL,
+                    request_json TEXT,
+                    response_text TEXT
+                );
                 CREATE TABLE IF NOT EXISTS trace_runs (
                     id TEXT PRIMARY KEY,
                     model_id TEXT NOT NULL,
@@ -342,6 +354,25 @@ class WorkspaceStore:
             )
 
     # -------------------- Phase 2: Trace Run History --------------------
+
+    def log_experiment(self, client: str, method: str, path: str, model_id: Optional[str], status: int,
+                       seconds: float, request_text: str, response_text: str) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                "INSERT INTO experiments (created_at, client, method, path, model_id, status, seconds, request_json,"
+                " response_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (_now_iso(), client, method, path, model_id, status, round(seconds, 3), request_text, response_text),
+            )
+
+    def list_experiments(self, model_id: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT id, created_at, client, method, path, model_id, status, seconds, request_json, response_text"
+                " FROM experiments WHERE (? IS NULL OR model_id = ?) ORDER BY id DESC LIMIT ?",
+                (model_id, model_id, int(limit)),
+            ).fetchall()
+        keys = ("id", "created_at", "client", "method", "path", "model_id", "status", "seconds", "request", "response")
+        return [dict(zip(keys, r)) for r in rows][::-1]
 
     def save_trace_run(
         self,

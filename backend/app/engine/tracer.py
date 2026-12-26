@@ -3,6 +3,8 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from contextlib import contextmanager
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -496,25 +498,38 @@ def run_activation_patch(
     neuron_indices: Optional[List[int]] = None,
     sweep_all_layers: bool = True,
     max_neurons: int = 32,
+    clean_answer: Optional[str] = None,
+    corrupted_answer: Optional[str] = None,
+    pairs: Optional[List[List[str]]] = None,
+    positions: str = "all",
 ) -> Dict[str, Any]:
     task = session.meta["task"]
+    if positions not in ("all", "last"):
+        raise ValueError("positions is 'all' or 'last'.")
+    if pairs:
+        return _patch_pairs(session, layer, clean_prompt, corrupted_prompt, clean_answer, corrupted_answer,
+                            pairs, neuron_indices, max_neurons, positions)
     dev = get_model_device(session.active_model)
     target_layer = layer if layer in session.layer_names else session.layer_names[min(len(session.layer_names) // 2, len(session.layer_names) - 1)]
 
     if task == "causal_lm":
         c_text = clean_prompt or "The capital of France is"
         x_text = corrupted_prompt or "The capital of Poland is"
-        c_ids, c_toks = _tokenize_single(session, c_text, dev)
-        x_ids, x_toks = _tokenize_single(session, x_text, dev)
-        # Align lengths by taking common tail length so patching positions align cleanly
-        min_len = min(c_ids.shape[1], x_ids.shape[1])
-        c_in = c_ids[:, -min_len:]
-        x_in = x_ids[:, -min_len:]
+        c_in, _ = _tokenize_single(session, c_text, dev)
+        x_in, _ = _tokenize_single(session, x_text, dev)
+        if c_in.shape[1] != x_in.shape[1]:
+            raise ValueError(
+                f"Patching swaps activations position by position, so both prompts need the same number of "
+                f"tokens: {c_text!r} has {c_in.shape[1]}, {x_text!r} has {x_in.shape[1]}. "
+                "Swap one word for one word, e.g. 'France' for 'Poland'.")
         c_logits, _, c_acts = _capture_activations(session, c_in, session.layer_names)
-        x_logits, _, _ = _capture_activations(session, x_in, [])
-        c_tok_id = int(target_idx) if target_idx is not None else int(torch.argmax(c_logits[0, -1]).item())
-        x_tok_id = int(torch.argmax(x_logits[0, -1]).item())
+        x_logits, _, x_acts = _capture_activations(session, x_in, [target_layer])
+        c_tok_id = (answer_token(session, clean_answer) if clean_answer else
+                    int(target_idx) if target_idx is not None else int(torch.argmax(c_logits[0, -1]).item()))
+        x_tok_id = answer_token(session, corrupted_answer) if corrupted_answer else int(torch.argmax(x_logits[0, -1]).item())
         if x_tok_id == c_tok_id:
+            if corrupted_answer:
+                raise ValueError("The two answers are the same token; give two different answers.")
             top2 = torch.topk(c_logits[0, -1], k=2).indices.tolist()
             x_tok_id = int(top2[1])
 
@@ -526,9 +541,11 @@ def run_activation_patch(
         context_info: Dict[str, Any] = {
             "clean_input": c_text,
             "corrupted_input": x_text,
-            "aligned_tokens": min_len,
+            "aligned_tokens": int(c_in.shape[1]),
             "clean_token": session.tokenizer.decode([c_tok_id]),
             "corrupted_token": session.tokenizer.decode([x_tok_id]),
+            "answers_from": "given" if clean_answer and corrupted_answer else (
+                "the model's top guesses: give clean_answer and corrupted_answer to test a specific fact"),
             "metric_name": "logit_diff(clean_tok - corrupt_tok)",
         }
     else:
@@ -540,7 +557,7 @@ def run_activation_patch(
         c_in = eval_x[c_idx : c_idx + 1].to(dev)
         x_in = eval_x[x_idx : x_idx + 1].to(dev)
         c_logits, _, c_acts = _capture_activations(session, c_in, session.layer_names, raw=True)
-        x_logits, _, _ = _capture_activations(session, x_in, [])
+        x_logits, _, x_acts = _capture_activations(session, x_in, [target_layer], raw=True)
 
         if task == "binary_classification":
             def _metric(logits: torch.Tensor) -> float:
@@ -583,6 +600,9 @@ def run_activation_patch(
             patched = t.clone()
             src = clean_tensor.to(device=t.device, dtype=t.dtype)
             if src.shape == patched.shape:
+                if task == "causal_lm" and positions == "last":  # (batch, seq, neurons): only the last word
+                    src, keep = src.clone(), patched.clone()
+                    src[:, :-1] = keep[:, :-1]
                 if n_idx is None:
                     patched = src
                 else:
@@ -611,11 +631,22 @@ def run_activation_patch(
                 }
             )
 
-    _, out_d = get_layer_dims(get_module(session.active_model, target_layer))
+    target_mod = get_module(session.active_model, target_layer)
+    _, out_d = get_layer_dims(target_mod)
+    picked = "given"
     if neuron_indices:
         test_neurons = [int(i) for i in neuron_indices if 0 <= int(i) < out_d][:max_neurons]
     else:
-        test_neurons = list(range(min(out_d, max_neurons)))
+        # test the neurons whose value differs most between the two inputs, not simply the first few
+        c_t, x_t = c_acts[target_layer], x_acts.get(target_layer)
+        axis = kinds.neuron_axis(target_mod, c_t)
+        if x_t is not None and c_t.shape == x_t.shape and c_t.shape[axis] == out_d:
+            gap_per = (c_t - x_t).abs().movedim(axis, -1).reshape(-1, out_d).sum(0)
+            test_neurons = torch.argsort(gap_per, descending=True)[:max_neurons].tolist()
+            picked = "largest difference between the two inputs"
+        else:
+            test_neurons = list(range(min(out_d, max_neurons)))
+            picked = "the first ones"
 
     neuron_sweep = []
     for ni in test_neurons:
@@ -630,7 +661,9 @@ def run_activation_patch(
         )
     neuron_sweep.sort(key=lambda r: abs(r["recovery_ratio"]), reverse=True)
 
-    best_layer = max(layer_sweep, key=lambda r: abs(r["recovery_ratio"])) if layer_sweep else None
+    # Patching the output layer copies the clean answer outright, so it always "recovers" 100%: not ranked.
+    ranked = [r for r in layer_sweep if r["layer"] != session.layer_names[-1]] or layer_sweep
+    best_layer = max(ranked, key=lambda r: abs(r["recovery_ratio"])) if ranked else None
     summary = (
         f"Clean={clean_m:.3f}, Corrupted={corrupt_m:.3f} (gap={gap:.3f}). "
         + (
@@ -639,10 +672,14 @@ def run_activation_patch(
             else ""
         )
         + (
-            f"Top neuron in '{target_layer}': #{neuron_sweep[0]['neuron_index']} (recovery={neuron_sweep[0]['recovery_ratio']:.2%})."
+            f"Top neuron in '{target_layer}': #{neuron_sweep[0]['neuron_index']} (recovery={neuron_sweep[0]['recovery_ratio']:.2%}; "
+            f"best of {len(neuron_sweep)} tested, picked by {picked}, out of {out_d})."
             if neuron_sweep
             else ""
         )
+        + (" Every position was patched, so early layers carry the swapped word itself and recover a lot "
+           "by default; patch the last position only to see where the answer forms."
+           if task == "causal_lm" and positions == "all" else "")
     )
 
     return {
@@ -650,13 +687,51 @@ def run_activation_patch(
         "branch": session.current_branch,
         "target_layer": target_layer,
         "context": context_info,
+        "positions": positions if task == "causal_lm" else "all",
         "clean_metric": round(clean_m, 5),
         "corrupted_metric": round(corrupt_m, 5),
         "metric_gap": round(gap, 5),
         "layer_sweep": layer_sweep,
         "neuron_sweep": neuron_sweep,
+        "neurons_tested": {"count": len(neuron_sweep), "of": out_d, "picked_by": picked},
         "summary": summary,
     }
+
+
+def answer_token(session: ModelSession, word: str) -> int:
+    """The token id of an answer word as it would follow a prompt (with a leading space)."""
+    ids = session.tokenizer(word if word.startswith(" ") else f" {word}", add_special_tokens=False)["input_ids"]
+    if not ids:
+        raise ValueError(f"{word!r} has no tokens.")
+    return int(ids[0])
+
+
+def _patch_pairs(session: ModelSession, layer, clean_prompt, corrupted_prompt, clean_answer, corrupted_answer,
+                 pairs: List[List[str]], neuron_indices, max_neurons, positions: str = "all") -> Dict[str, Any]:
+    """Patching over several prompt pairs: one pair is an anecdote, so report each layer's mean ± spread."""
+    if session.meta["task"] != "causal_lm":
+        raise ValueError("Prompt pairs are for language models; toy models use sample indices.")
+    rows = ([[clean_prompt, corrupted_prompt, clean_answer, corrupted_answer]] if clean_prompt and corrupted_prompt else [])
+    rows += [list(p) + [None] * (4 - len(p)) for p in pairs]
+    if any(len(r) != 4 or not r[0] or not r[1] for r in rows):
+        raise ValueError("Each pair is [clean, corrupted] or [clean, corrupted, clean_answer, corrupted_answer].")
+    runs = [run_activation_patch(session, layer, r[0], r[1], target_idx=None, neuron_indices=neuron_indices,
+                                 sweep_all_layers=True, max_neurons=max_neurons, clean_answer=r[2],
+                                 corrupted_answer=r[3], positions=positions) for r in rows]
+    per_layer = []
+    for i, entry in enumerate(runs[0]["layer_sweep"]):
+        vals = torch.tensor([r["layer_sweep"][i]["recovery_ratio"] for r in runs])
+        per_layer.append({"layer": entry["layer"], "mean_recovery": round(float(vals.mean()), 4),
+                          "std_recovery": round(float(vals.std()) if len(vals) > 1 else 0.0, 4)})
+    best = max([r for r in per_layer if r["layer"] != session.layer_names[-1]] or per_layer,
+               key=lambda r: abs(r["mean_recovery"]))
+    result = dict(runs[0])
+    result["pairs"] = {"n": len(runs), "layers": per_layer, "best_layer": best,
+                       "each": [{"clean": r["context"]["clean_input"], "corrupted": r["context"]["corrupted_input"],
+                                 "metric_gap": r["metric_gap"]} for r in runs]}
+    result["summary"] = (f"Over {len(runs)} prompt pairs, strongest causal layer: '{best['layer']}' "
+                         f"(recovery {best['mean_recovery']:.2%} ± {best['std_recovery']:.2%}). " + runs[0]["summary"])
+    return result
 
 
 def _collect_layer_activations(
@@ -788,19 +863,30 @@ def run_sae_decompose(
     prompt: Optional[str] = None,
     latent_mult: int = 2,
     l1_coef: float = 0.01,
-    steps: int = 120,
+    steps: int = 300,
     top_k_features: int = 12,
+    prompts: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    """A small sparse autoencoder on one layer's activations.
+
+    Fitted on every token of many sentences (the check sentences by default), with a fifth of the
+    tokens held out to score it. Real SAEs train on millions of tokens; this is a sketch, and the
+    result says how many samples it saw.
+    """
     _linear_only(session, "The sparse autoencoder")
     if layer not in session.layer_names:
         raise KeyError(f"Layer '{layer}' not found.")
     dev = get_model_device(session.active_model)
     task = session.meta["task"]
     if task == "causal_lm":
-        text = prompt or session.meta["default_prompt"]
-        inp, labels = _tokenize_single(session, text, dev)
-        _, _, cap = _capture_activations(session, inp, [layer])
-        acts = cap[layer][0].float()  # (seq, D)
+        texts = list(dict.fromkeys(prompts or ([prompt] if prompt else []) + list(session.check_prompts)))
+        rows, labels = [], []
+        for text in texts:
+            inp, toks = _tokenize_single(session, text, dev)
+            _, _, cap = _capture_activations(session, inp, [layer])
+            rows.append(cap[layer][0].float())  # (seq, D)
+            labels += [f"{t!r} in {text[:40]!r}" for t in toks]
+        acts = torch.cat(rows)
     else:
         x_cpu = session.meta["eval_inputs"].float()
         labels = list(session.meta["sample_labels"])
@@ -808,18 +894,23 @@ def run_sae_decompose(
         acts = cap[layer].reshape(x_cpu.shape[0], -1).float()
 
     n_rows, in_dim = acts.shape
-    # Cap latent dim for speed on wide LLMs while remaining faithful
-    latent_dim = min(512, max(4, in_dim * max(1, min(8, int(latent_mult)))))
+    g = torch.Generator().manual_seed(42)
+    order = torch.randperm(n_rows, generator=g)
+    n_test = n_rows // 5 if n_rows >= 10 else 0
+    test_rows, train_rows = order[:n_test], order[n_test:]
+    # more features than samples just memorises them
+    latent_dim = min(512, max(4, in_dim * max(1, min(8, int(latent_mult)))), max(4, len(train_rows)))
     torch.manual_seed(42)
 
     enc = nn.Linear(in_dim, latent_dim)
     dec = nn.Linear(latent_dim, in_dim, bias=False)
-    opt = torch.optim.Adam(list(enc.parameters()) + list(dec.parameters()), lr=0.02)
+    opt = torch.optim.Adam(list(enc.parameters()) + list(dec.parameters()), lr=3e-3)
 
     loss_curve = []
-    center = acts.mean(dim=0, keepdim=True)
-    x_norm = acts - center
-    n_steps = max(20, min(400, int(steps)))
+    center = acts[train_rows].mean(dim=0, keepdim=True)
+    x_all = acts - center
+    x_norm = x_all[train_rows]
+    n_steps = max(20, min(1000, int(steps)))
     log_every = max(1, n_steps // 10)
     for step in range(1, n_steps + 1):
         opt.zero_grad()
@@ -837,14 +928,25 @@ def run_sae_decompose(
         if step == 1 or step % log_every == 0 or step == n_steps:
             loss_curve.append({"step": step, "mse": round(float(mse.item()), 6), "l1": round(float(l1.item()), 6)})
 
+    def explained(x: torch.Tensor) -> Optional[float]:
+        if not len(x):
+            return None
+        err = float(F.mse_loss(dec(F.relu(enc(x))), x).item())
+        var = float(x.pow(2).mean().item())
+        return round(1.0 - err / var, 4) if var > 1e-10 else 1.0
+
     with torch.no_grad():
-        z_final = F.relu(enc(x_norm))
-        x_hat = dec(z_final)
-        recon_mse = float(F.mse_loss(x_hat, x_norm).item())
-        var = float(x_norm.var().item())
-        explained_var = 1.0 - (recon_mse / var) if var > 1e-10 else 1.0
+        z_final = F.relu(enc(x_all))
+        recon_mse = float(F.mse_loss(dec(z_final[train_rows]), x_norm).item())
+        explained_var = explained(x_norm)
+        held_out_var = explained(x_all[test_rows])
         l0 = float((z_final > 1e-4).float().sum(dim=-1).mean().item())
         dec_w = dec.weight.detach()  # (in_dim, latent_dim)
+
+    warning = None
+    if len(train_rows) < 20 * latent_dim:
+        warning = (f"Only {len(train_rows)} training samples for {latent_dim} features: treat these features as rough "
+                   "hints, not findings. Add more sentences (or check sentences) to firm them up.")
 
     mean_act = z_final.mean(dim=0)
     top_f = torch.argsort(mean_act, descending=True)[: min(top_k_features, latent_dim)].tolist()
@@ -876,10 +978,14 @@ def run_sae_decompose(
         "input_dim": int(in_dim),
         "latent_dim": int(latent_dim),
         "num_samples": int(n_rows),
+        "train_samples": int(len(train_rows)),
+        "held_out_samples": int(n_test),
         "steps": n_steps,
         "recon_mse": round(recon_mse, 6),
-        "explained_variance": round(float(explained_var), 4),
+        "explained_variance": explained_var,
+        "held_out_explained_variance": held_out_var,
         "avg_active_latents": round(l0, 3),
+        "warning": warning,
         "loss_curve": loss_curve,
         "features": features,
     }
@@ -892,84 +998,189 @@ def discover_circuit(
     keep_fraction: float = 0.35,
     min_edges_per_layer: int = 2,
     max_display_edges: int = 180,
+    answer: Optional[str] = None,
+    ablation: str = "zero",
+    prompts: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Taylor edge attribution (|W * grad_W|) + temporary faithfulness test with guaranteed weight restore."""
+    """Taylor edge attribution (|W * grad_W|) of the answer's log-probability, then a temporary test.
+
+    The test keeps only the chosen edges, and compares with a random set of the same size per layer:
+    a circuit is only meaningful if it beats that baseline. For a language model it is also tested
+    on the held-out check sentences. Removed edges are set to zero, or with ablation="mean" replaced
+    by their average contribution (zero puts the model on inputs it never saw). Weights are always restored.
+    With more prompts of one task, edges are scored over all of them, and every 4th is held out:
+    a circuit from one prompt fits that sentence, not the task.
+    """
     _linear_only(session, "Circuit discovery")
+    if ablation not in ("zero", "mean"):
+        raise ValueError("ablation is 'zero' or 'mean'.")
     task = session.meta["task"]
     dev = get_model_device(session.active_model)
     model = session.active_model
     keep_frac = max(0.05, min(1.0, float(keep_fraction)))
 
     if task == "causal_lm":
-        text = prompt or session.meta["default_prompt"]
-        inp, _ = _tokenize_single(session, text, dev)
+        texts = list(dict.fromkeys([prompt or session.meta["default_prompt"], *(p for p in prompts or [] if p.strip())]))
+        held_texts = texts[3::4]
+        inps = [_tokenize_single(session, t, dev)[0] for t in texts if t not in held_texts]
+        if answer:
+            target_idx = answer_token(session, answer)
+        checks = [_tokenize_single(session, t, dev)[0]
+                  for t in held_texts or [t for t in session.check_prompts if t not in texts]]
+        held_kind = "held-out prompts of the task" if held_texts else "held-out check sentences"
     else:
-        inp = session.meta["eval_inputs"].float().to(dev)
+        inps = [session.meta["eval_inputs"].float().to(dev)]
+        checks, held_kind = [], ""
 
-    # Save baseline output (no grad)
-    with torch.no_grad():
-        base_logits, _ = _forward_logits(model, inp, task)
-        base_logits_cpu = base_logits.detach().cpu().float()
+    # A head that shares its weights with the word vectors would also cut the inputs: leave it whole.
+    tied = getattr(model, "get_input_embeddings", lambda: None)()
+    layers = [n for n in session.layer_names
+              if tied is None or get_module(model, n).weight is not getattr(tied, "weight", None)]
 
-    # Compute first-order Taylor scores |w * grad_w|
-    model.zero_grad(set_to_none=True)
-    layer_scores: Dict[str, torch.Tensor] = {}
-    layer_orig_weights: Dict[str, torch.Tensor] = {}
-    layer_masks: Dict[str, torch.Tensor] = {}
+    # Baseline outputs, and each layer's average input for mean ablation
+    sums: Dict[str, Any] = {}
+
+    def _mean_hook(lname: str):
+        def _pre(_m: nn.Module, args: Any) -> None:
+            x = args[0].detach().float()
+            x = x.reshape(-1, x.shape[-1])
+            total, count = sums.get(lname, (0.0, 0))
+            sums[lname] = (total + x.sum(0), count + x.shape[0])
+        return _pre
+
+    pre = [get_module(model, n).register_forward_pre_hook(_mean_hook(n)) for n in layers]
     try:
-        logits, _ = _forward_logits(model, inp, task)
-        if task == "causal_lm":
-            tgt = int(target_idx) if target_idx is not None else int(torch.argmax(logits[0, -1]).item())
-            loss_obj = logits[0, -1, tgt]
-        elif task == "binary_classification":
-            loss_obj = logits.abs().sum()
-        else:
-            if target_idx is not None:
-                loss_obj = logits[:, int(target_idx)].sum()
-            else:
-                preds = logits.detach().argmax(dim=-1)
-                loss_obj = logits.gather(1, preds.unsqueeze(1)).sum()
-        loss_obj.backward()
-
-        for lname in session.layer_names:
-            mod = get_module(model, lname)
-            if mod.weight.grad is None:
-                continue
-            w = get_canonical_weight(mod).detach().cpu().float()
-            g = mod.weight.grad.detach().cpu().float()
-            if mod.__class__.__name__ == "Conv1D":
-                g = g.T
-            score = (w * g).abs()
-            layer_scores[lname] = score
-            layer_orig_weights[lname] = mod.weight.data.detach().clone()
+        with torch.no_grad():
+            base_list = [_forward_logits(model, x, task)[0].detach().cpu().float() for x in inps]
     finally:
-        model.zero_grad(set_to_none=True)
+        for h in pre:
+            h.remove()
+    means = {k: total / count for k, (total, count) in sums.items()}
+    with torch.no_grad():
+        check_base = [_forward_logits(model, c, task)[0].detach().cpu().float() for c in checks]
 
-    # Global threshold with min_edges_per_layer guarantee
-    all_scores_list = [s.reshape(-1) for s in layer_scores.values() if s.numel() > 0]
-    total_edges = sum(int(s.numel()) for s in all_scores_list)
-    if total_edges == 0:
-        raise ValueError("No gradient flow found to score circuit edges.")
-    # Sample if gigantic (>500k params) to avoid memory blowup during quantile
-    flat_all = torch.cat(all_scores_list)
-    if flat_all.numel() > 500_000:
-        sample = flat_all[torch.linspace(0, flat_all.numel() - 1, 200_000).long()]
-        thresh = float(torch.quantile(sample, 1.0 - keep_frac).item())
-    else:
-        thresh = float(torch.quantile(flat_all, 1.0 - keep_frac).item())
+    # Every weight as it was, so each test below can put it back
+    layer_orig_weights = {n: get_module(model, n).weight.data.detach().clone() for n in layers}
+    targets: List[int] = []
+    # Mean ablation swaps an edge's input for its average, so its effect is w·g·(x - mean), not w·g·x:
+    # that needs each layer's output gradient summed over positions.
+    out_grad: Dict[str, torch.Tensor] = {}
+
+    def _grad_hook(lname: str):
+        def _fwd(_m: nn.Module, _i: Any, out: torch.Tensor) -> None:
+            def _keep(g: torch.Tensor) -> None:
+                out_grad[lname] = g.detach().float().reshape(-1, g.shape[-1]).sum(0).cpu()
+            if out.requires_grad:
+                out.register_hook(_keep)
+        return _fwd
+
+    @contextmanager
+    def _applied(masks: Optional[Dict[str, torch.Tensor]]):
+        """Runs with only the masked-in edges, then restores every weight (even on error)."""
+        hooks = []
+        try:
+            with torch.no_grad():
+                for lname, mask in (masks or {}).items():
+                    mod = get_module(model, lname)
+                    m = mask.to(device=mod.weight.device, dtype=mod.weight.dtype)
+                    if ablation == "mean" and lname in means:
+                        w = get_canonical_weight(mod).detach().float()  # (out, in), before masking
+                        const = ((w * (1 - m.float())) @ means[lname].to(w.device)).to(mod.weight.dtype)
+                        hooks.append(mod.register_forward_hook(lambda _m, _i, out, c=const: out + c))
+                    mod.weight.data.mul_(m.T if mod.__class__.__name__ == "Conv1D" else m)
+            yield
+        finally:
+            for h in hooks:
+                h.remove()
+            with torch.no_grad():
+                for lname, orig_w in layer_orig_weights.items():
+                    get_module(model, lname).weight.data.copy_(orig_w)
+
+    def _taylor(masks: Optional[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+        """First-order scores |w * grad_w| of the answer's log-probability, summed over the prompts,
+        with the edges outside `masks` already removed."""
+        scores: Dict[str, torch.Tensor] = {}
+        targets.clear()
+        try:
+            with _applied(masks):
+                for inp in inps:
+                    model.zero_grad(set_to_none=True)
+                    out_grad.clear()
+                    fwd = ([get_module(model, n).register_forward_hook(_grad_hook(n)) for n in layers]
+                           if ablation == "mean" else [])
+                    try:
+                        with torch.backends.cudnn.flags(enabled=False):  # LSTM/GRU backward in eval mode
+                            logits, _ = _forward_logits(model, inp, task)
+                    finally:
+                        for h in fwd:
+                            h.remove()
+                    if task == "causal_lm":
+                        tgt = int(target_idx) if target_idx is not None else int(torch.argmax(logits[0, -1]).item())
+                        targets.append(tgt)
+                        loss_obj = F.log_softmax(logits[0, -1].float(), -1)[tgt]
+                    elif task == "binary_classification":
+                        sign = (logits.detach() >= 0).float() * 2 - 1  # towards each sample's predicted class
+                        loss_obj = F.logsigmoid(logits.float() * sign).sum()
+                    else:
+                        cls = (torch.full((logits.shape[0],), int(target_idx), device=logits.device)
+                               if target_idx is not None else logits.detach().argmax(dim=-1))
+                        loss_obj = F.log_softmax(logits.float(), -1).gather(1, cls.unsqueeze(1)).sum()
+                    loss_obj.backward()
+
+                    for lname in layers:
+                        mod = get_module(model, lname)
+                        if mod.weight.grad is None:
+                            continue
+                        w = get_canonical_weight(mod).detach().cpu().float()
+                        g = mod.weight.grad.detach().cpu().float()
+                        if mod.__class__.__name__ == "Conv1D":
+                            g = g.T
+                        if ablation == "mean" and lname in out_grad and lname in means:
+                            g = g - torch.outer(out_grad[lname], means[lname].cpu())
+                        scores[lname] = scores.get(lname, 0) + (w * g).abs()
+        finally:
+            model.zero_grad(set_to_none=True)
+        return scores
+
+    def _select(scores: Dict[str, torch.Tensor], frac: float,
+                allowed: Optional[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+        """The top `frac` of all edges by score, from those still `allowed`, at least a few per layer."""
+        if allowed:
+            scores = {n: torch.where(allowed[n], s, torch.full_like(s, -1.0)) for n, s in scores.items()}
+        flat = torch.cat([s.reshape(-1) for s in scores.values()])
+        if flat.numel() > 500_000:  # quantile of a random sample: exact quantile needs too much memory
+            flat = flat[torch.randint(0, flat.numel(), (200_000,), generator=torch.Generator().manual_seed(0))]
+        thresh = float(torch.quantile(flat, 1.0 - frac).item())
+        masks = {}
+        for lname, score in scores.items():
+            mask = (score >= thresh) & (score >= 0)
+            min_k = min(int(min_edges_per_layer), int(score.numel()))
+            if int(mask.sum().item()) < min_k:
+                mask = torch.zeros_like(mask)
+                mask.view(-1)[torch.topk(score.reshape(-1), k=min_k).indices] = True
+            masks[lname] = mask
+        return masks
+
+    # One cut of 90% misjudges edges: their scores assume the rest is still there. So cut in rounds,
+    # scoring again with the earlier cuts in place (iterative pruning).
+    layer_masks: Optional[Dict[str, torch.Tensor]] = None
+    rounds = [f for f in (0.5, 0.25) if f > 1.5 * keep_frac] + [keep_frac]
+    for frac in rounds:
+        layer_scores = _taylor(layer_masks)
+        if not layer_scores or sum(int(s.numel()) for s in layer_scores.values()) == 0:
+            raise ValueError("No gradient flow found to score circuit edges.")
+        layer_masks = _select(layer_scores, frac, layer_masks)
+    total_edges = sum(int(s.numel()) for s in layer_scores.values())
 
     kept_total = 0
     display_edges = []
     layer_stats = []
+    random_masks: Dict[str, torch.Tensor] = {}
+    g_rand = torch.Generator().manual_seed(1)
     for lname, score in layer_scores.items():
-        mask = score >= thresh
-        min_k = min(int(min_edges_per_layer), int(score.numel()))
-        if int(mask.sum().item()) < min_k:
-            flat_idx = torch.topk(score.reshape(-1), k=min_k).indices
-            mask = torch.zeros_like(mask)
-            mask.view(-1)[flat_idx] = True
-        layer_masks[lname] = mask
+        mask = layer_masks[lname]
         k_cnt = int(mask.sum().item())
+        random_masks[lname] = torch.rand(score.shape, generator=g_rand) < (k_cnt / max(1, score.numel()))
         kept_total += k_cnt
         layer_stats.append(
             {
@@ -998,43 +1209,36 @@ def discover_circuit(
     display_edges.sort(key=lambda e: e["taylor_score"], reverse=True)
     display_edges = display_edges[:max_display_edges]
 
-    # Temporary faithfulness test (guaranteed rollback)
-    try:
-        with torch.no_grad():
-            for lname, mask in layer_masks.items():
-                mod = get_module(model, lname)
-                m = mask.to(device=mod.weight.device, dtype=mod.weight.dtype)
-                if mod.__class__.__name__ == "Conv1D":
-                    m = m.T
-                mod.weight.data.mul_(m)
-            circ_logits, _ = _forward_logits(model, inp, task)
-            circ_logits_cpu = circ_logits.detach().cpu().float()
-    finally:
-        with torch.no_grad():
-            for lname, orig_w in layer_orig_weights.items():
-                get_module(model, lname).weight.data.copy_(orig_w)
+    def _masked_logits(masks: Dict[str, torch.Tensor], inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+        with _applied(masks), torch.no_grad():
+            return [_forward_logits(model, x, task)[0].detach().cpu().float() for x in inputs]
 
-    mse = float(F.mse_loss(circ_logits_cpu, base_logits_cpu).item())
-    if task == "causal_lm":
-        bp = F.softmax(base_logits_cpu[0, -1], dim=-1)
-        cp = F.softmax(circ_logits_cpu[0, -1], dim=-1)
-        kl = float(F.kl_div(cp.clamp(min=1e-9).log(), bp, reduction="sum").item())
-        pred_match = float(int(bp.argmax().item() == cp.argmax().item()))
-        metric_label = "kl_divergence"
-        metric_val = kl
-    elif task == "binary_classification":
-        bp = (torch.sigmoid(base_logits_cpu.squeeze(-1)) >= 0.5).int()
-        cp = (torch.sigmoid(circ_logits_cpu.squeeze(-1)) >= 0.5).int()
-        pred_match = float((bp == cp).float().mean().item())
-        metric_label = "mse"
-        metric_val = mse
-    else:
-        bp = F.softmax(base_logits_cpu, dim=-1)
-        cp = F.softmax(circ_logits_cpu, dim=-1)
-        kl = float(F.kl_div(cp.clamp(min=1e-9).log(), bp, reduction="batchmean").item())
-        pred_match = float((bp.argmax(dim=-1) == cp.argmax(dim=-1)).float().mean().item())
-        metric_label = "kl_divergence"
-        metric_val = kl
+    def _faith(base: torch.Tensor, circ: torch.Tensor) -> Dict[str, float]:
+        mse = float(F.mse_loss(circ, base).item())
+        if task == "causal_lm":
+            bp, cp = F.softmax(base[0, -1], dim=-1), F.softmax(circ[0, -1], dim=-1)
+            return {"prediction_match": float(int(bp.argmax().item() == cp.argmax().item())), "mse": mse,
+                    "kl_divergence": float(F.kl_div(cp.clamp(min=1e-9).log(), bp, reduction="sum").item())}
+        if task == "binary_classification":
+            bp = (torch.sigmoid(base.squeeze(-1)) >= 0.5).int()
+            cp = (torch.sigmoid(circ.squeeze(-1)) >= 0.5).int()
+            return {"prediction_match": float((bp == cp).float().mean().item()), "mse": mse}
+        bp, cp = F.softmax(base, dim=-1), F.softmax(circ, dim=-1)
+        return {"prediction_match": float((bp.argmax(dim=-1) == cp.argmax(dim=-1)).float().mean().item()), "mse": mse,
+                "kl_divergence": float(F.kl_div(cp.clamp(min=1e-9).log(), bp, reduction="batchmean").item())}
+
+    def _mean_of(rows: List[Dict[str, float]]) -> Dict[str, float]:
+        return {k: round(sum(r[k] for r in rows) / len(rows), 6) for k in rows[0]} if rows else {}
+
+    n = len(inps)
+    circ_all = _masked_logits(layer_masks, [*inps, *checks])
+    rand_all = _masked_logits(random_masks, [*inps, *checks])
+    faith = _mean_of([_faith(b, c) for b, c in zip(base_list, circ_all[:n])])
+    baseline = _mean_of([_faith(b, c) for b, c in zip(base_list, rand_all[:n])])
+    held = _mean_of([_faith(b, c) for b, c in zip(check_base, circ_all[n:])])
+    held_rand = _mean_of([_faith(b, c) for b, c in zip(check_base, rand_all[n:])])
+    metric_label = "kl_divergence" if "kl_divergence" in faith else "mse"
+    beats = faith[metric_label] < baseline[metric_label]
 
     return {
         "model_id": session.model_id,
@@ -1045,15 +1249,22 @@ def discover_circuit(
         "sparsity_achieved": round(1.0 - kept_total / max(1, total_edges), 4),
         "layer_stats": layer_stats,
         "edges": display_edges,
-        "faithfulness": {
-            "prediction_match": round(pred_match, 4),
-            "mse": round(mse, 6),
-            metric_label: round(metric_val, 6),
-            "weights_restored": True,
-        },
+        "target": session.tokenizer.decode([targets[0]]) if task == "causal_lm" else None,
+        "n_prompts": n if task == "causal_lm" else None,
+        "ablation": ablation,
+        "left_whole": [n for n in session.layer_names if n not in layers],
+        "faithfulness": {**faith, "weights_restored": True},
+        "random_baseline": baseline,
+        "held_out": {"n": len(checks), "kind": held_kind, "circuit": held, "random": held_rand} if checks else None,
         "summary": (
-            f"Kept {kept_total}/{total_edges} edges ({(100.0 * kept_total / max(1, total_edges)):.1f}% active). "
-            f"Temporary faithfulness: {pred_match:.1%} prediction match, {metric_label}={metric_val:.5f}. Original weights restored."
+            f"Kept {kept_total}/{total_edges} edges ({(100.0 * kept_total / max(1, total_edges)):.1f}% active, "
+            f"{ablation} ablation{f', scored on {n} prompts' if n > 1 else ''}). Circuit: {faith['prediction_match']:.0%} prediction match, "
+            f"{metric_label}={faith[metric_label]:.5f}; a random set of the same size: "
+            f"{baseline['prediction_match']:.0%}, {metric_label}={baseline[metric_label]:.5f}"
+            + (" — the circuit beats chance." if beats else " — the circuit does NOT beat chance.")
+            + (f" On {len(checks)} {held_kind}: {held['prediction_match']:.0%} match "
+               f"(random {held_rand['prediction_match']:.0%})." if checks else "")
+            + " Original weights restored."
         ),
     }
 

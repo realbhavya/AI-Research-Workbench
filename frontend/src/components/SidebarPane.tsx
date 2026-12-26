@@ -11,6 +11,8 @@ interface Props {
   models: LoadedModelSummary[];
   activeModelId: string | null;
   onSelectModel: (id: string) => void;
+  onUnloadModel: (id: string) => void;
+  onExportLog: () => void;
   onOpenLoadModal: () => void;
   activeBranch: string;
   branches: BranchInfo[];
@@ -42,6 +44,8 @@ export const SidebarPane: React.FC<Props> = ({
   models,
   activeModelId,
   onSelectModel,
+  onUnloadModel,
+  onExportLog,
   onOpenLoadModal,
   activeBranch,
   branches,
@@ -81,19 +85,28 @@ export const SidebarPane: React.FC<Props> = ({
             <div className="dim">No models loaded. Click + Model to start.</div>
           ) : (
             models.map((m) => (
-              <div
-                key={m.model_id}
-                className={`item-row ${activeModelId === m.model_id ? "selected" : ""}`}
-                {...press(() => onSelectModel(m.model_id))}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div className="row" style={{ gap: 6 }}><span className="palette-accent-dot" /><span className="mono" style={{ fontWeight: 600 }}>{m.model_id}</span></div>
-                  <div className="dim">{m.model_key} · {m.device} · {m.total_params.toLocaleString()}p</div>
-                </div>
-                <span className="badge blue">{m.branch}</span>
+              <div key={m.model_id} className={`item-row ${activeModelId === m.model_id ? "selected" : ""}`}>
+                {/* two sibling buttons, not one inside another: screen readers cannot reach a nested one */}
+                <button type="button" className="item-row-main" aria-pressed={activeModelId === m.model_id}
+                  onClick={() => onSelectModel(m.model_id)}>
+                  <div style={{ minWidth: 0 }}>
+                    <div className="row" style={{ gap: 6 }}><span className="palette-accent-dot" /><span className="mono" style={{ fontWeight: 600 }}>{m.model_id}</span></div>
+                    <div className="dim">{m.model_key} · {m.device} · {m.total_params.toLocaleString()}p</div>
+                  </div>
+                  <span className="badge blue">{m.branch}</span>
+                </button>
+                <button type="button" className="icon-btn" aria-label={`Unload ${m.model_id}`}
+                  title="Unload: frees its GPU and CPU memory. Committed branches stay saved."
+                  onClick={() => onUnloadModel(m.model_id)}>
+                  ✕
+                </button>
               </div>
             ))
           )}
+          <button type="button" className="btn btn-sm" onClick={onExportLog}
+            title="Every run and change so far, with its exact request and the software versions, as Markdown">
+            Download experiment log
+          </button>
         </div>
 
         {/* Delta Branches (Level 1) */}

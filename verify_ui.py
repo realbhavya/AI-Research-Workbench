@@ -1,4 +1,4 @@
-"""Browser checks for the UI. Needs both servers running; use a throwaway WB_WORKSPACE for the backend.
+"""Browser checks for the UI. Needs both servers running; it unloads every model first.
     python .claude/skills/webapp-testing/scripts/with_server.py ... or, with servers up:
     .claude/webapp-venv/Scripts/python.exe verify_ui.py
 """
@@ -18,9 +18,13 @@ failed = []
 errors = []
 
 
-def api(path, body):
-    req = urllib.request.Request("http://127.0.0.1:8000" + path, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json"})
+TOKEN = os.environ.get("WB_TOKEN") or (pathlib.Path(os.environ.get("WB_WORKSPACE") or pathlib.Path(__file__).parent / "workspace")
+                                       / ".token").read_text().strip()
+
+
+def api(path, body=None, method=None):  # no body: GET
+    req = urllib.request.Request("http://127.0.0.1:8000" + path, data=None if body is None else json.dumps(body).encode(), method=method,
+                                 headers={"content-type": "application/json", "X-Workbench-Token": TOKEN})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
 
@@ -62,6 +66,8 @@ GPT2LMHeadModel(GPT2Config(vocab_size=32, n_embd=16, n_layer=2, n_head=2, n_posi
                            bos_token_id=0)).save_pretrained(sys.argv[1])
 """
 
+for old in api("/models")["models"]:  # start clean, so the checks can run again on the same backend
+    api(f"/models/{old['model_id']}", method="DELETE")
 api("/models/load", {"model_key": "xor_mlp", "model_id": "xor", "device": "cpu"})
 api("/models/load", {"model_key": "mod_add_mlp", "model_id": "modadd", "device": "cpu"})
 with sync_playwright() as p:
@@ -125,7 +131,7 @@ with sync_playwright() as p:
 
     tab("Model")
     row = page.locator("aside .item-row", has_text="xor_mlp").first
-    row.focus()
+    row.locator(".item-row-main").focus()  # Tab reaches the select button inside the row
     page.keyboard.press("Enter")
     page.wait_for_timeout(900)
     check("a model can be chosen with the keyboard", "selected" in (row.get_attribute("class") or ""))
@@ -199,9 +205,12 @@ with sync_playwright() as p:
 
     page.get_by_label("Answer", exact=True).fill("Paris")
     page.get_by_role("button", name="Change fact").click()
-    page.wait_for_timeout(5000)
-    check("changing a fact reports the chance before and after", page.get_by_text("unrelated test prompts").count()
-          + page.get_by_text("Changed elsewhere").count() == 1)
+    try:  # takes 5-10 s on a busy CPU
+        page.get_by_text(re.compile("Held-out check sentences")).wait_for(timeout=30000)
+    except Exception:
+        pass
+    check("changing a fact reports held-out sentences, not only the trained controls",
+          page.get_by_text(re.compile("Held-out check sentences")).count() == 1)
     page.get_by_text("Teach it with example sentences").click()
     page.get_by_label("Example sentences").fill("The capital of France is Paris")
     page.get_by_label("Training steps").select_option("20")
@@ -228,7 +237,10 @@ with sync_playwright() as p:
 
     rows = page.locator(".block-row")
     page.get_by_role("button", name="Copy block 0").click()
-    page.wait_for_timeout(1500)
+    try:
+        rows.nth(2).wait_for(timeout=15000)
+    except Exception:
+        pass
     check("a block can be copied", rows.count() == 3, rows.count())
     page.get_by_role("button", name="Move block 2 up").click()
     page.wait_for_timeout(1500)
@@ -285,12 +297,61 @@ with sync_playwright() as p:
           and page.get_by_label("context length (tokens)").input_value() == "128", toast())
     page.screenshot(path=str(SHOTS / "size.png"))
 
+    check("the status bar shows GPU memory", page.get_by_text(re.compile(r"GPU \d+\.\d/\d+\.\d GB")).count() == 1)
+    with page.expect_download() as got:
+        page.get_by_role("button", name="Download experiment log").click()
+    log = pathlib.Path(got.value.path()).read_text(encoding="utf-8")
+    check("the experiment log lists what was done", "blocks/fact" in log, log[:200])
+    page.once("dialog", lambda d: d.accept())
+    page.get_by_role("button", name="Unload modadd", exact=True).click()
+    page.wait_for_timeout(1500)
+    check("a model can be unloaded", page.get_by_role("button", name="Unload modadd", exact=True).count() == 0
+          and "modadd" not in json.dumps(api("/models")))
+
+    page.get_by_role("button", name=re.compile(r"^Tutorial$")).click()
+    page.get_by_role("button", name=re.compile("Run the walkthrough")).click()
+    card = page.locator(".tour-card")
+    card.wait_for()
+    page.wait_for_timeout(400)  # placed after it is drawn
+    was = card.bounding_box()
+    grip = page.locator(".tour-grip").bounding_box()
+    page.mouse.move(grip["x"] + grip["width"] / 2, grip["y"] + grip["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(grip["x"] - 200, grip["y"] + 100, steps=5)
+    page.mouse.up()
+    now = card.bounding_box()
+    check("the tutorial card can be dragged off what it covers",
+          was["x"] - now["x"] > 150 and now["y"] - was["y"] > 60, (was, now))  # page 1 starts centred, so room to move
+    page.get_by_role("button", name="Close tutorial").click()
+
+    page.set_viewport_size({"width": 1100, "height": 720})
+    page.wait_for_timeout(500)
+    if not page.locator("aside.pane").first.is_visible():
+        page.locator('button[title^="Toggle Node Palette"]').click()
+        page.wait_for_timeout(400)
+    page.locator("aside .item-row-main", has_text="xor").first.click()
+    page.wait_for_timeout(600)
+    page.get_by_role("button", name="Neurons", exact=True).click()
+    page.wait_for_timeout(1000)
+    page.locator('[data-neuron^="fc1:"] circle').first.click(force=True)
+    page.wait_for_timeout(600)
+    panel = page.locator(".neuron-panel").bounding_box()
+    right = max(b["x"] + b["width"] for b in (n.bounding_box() for n in page.locator("[data-neuron]").all()) if b)
+    check("the neuron panel leaves the outputs visible", panel and right <= panel["x"], (right, panel))
+    page.get_by_role("button", name="Layers", exact=True).click()
+
     page.set_viewport_size({"width": 600, "height": 800})
     page.evaluate("document.activeElement.blur()")
     page.locator("body").press("2")
     page.wait_for_timeout(700)
     right = page.get_by_role("button", name=re.compile("Compare & Report")).bounding_box()
     check("tracer sub-tabs fit a 600px window", right["x"] + right["width"] <= 600, right)
+    page.locator('button[title^="Toggle Node Palette"]').click()
+    page.wait_for_timeout(400)
+    page.locator("aside .item-row-main", has_text="xor").first.click()
+    page.wait_for_timeout(600)
+    check("in a narrow window, picking a model closes the drawer over the canvas",
+          not page.locator("aside.pane").first.is_visible())
     check("no page errors", not errors, errors[:3])
 
 print("ALL UI CHECKS PASSED" if not failed else f"{len(failed)} UI CHECK(S) FAILED")

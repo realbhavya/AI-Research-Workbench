@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { api, BlockInfo, BlocksCompare, BlocksScan, FactResult, ModelSizes } from "../api";
+import { api, BlockInfo, BlocksCompare, BlocksScan, FactCheck, FactResult, ModelSizes } from "../api";
 import { ModelChange, Release } from "./ArrowPanel";
 import { ModelSize } from "./ModelSize";
 import { PartCode } from "./PartCode";
@@ -23,6 +23,25 @@ const partName = (a: BlockInfo["additions"][number]) =>
   a.type === "replace" ? `${USING[a.using!]} instead of ${TARGET[a.target!]}` : PARTS[a.type];
 
 const percent = (p: number) => `${(p * 100).toFixed(p < 0.01 ? 2 : 1)}%`;
+const lines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
+
+/** Sentences the fact edit never saw: did the new answer show up there? */
+const FactChecks: React.FC<{ title: string; rows?: FactCheck[]; good: string; bad: string; wantRise: boolean }> = (
+  { title, rows, good, bad, wantRise }) => {
+  if (!rows?.length) return null;
+  const rose = (r: FactCheck) => r.answer_after > Math.max(0.1, 3 * r.answer_before);
+  return (
+    <div>
+      <span className="dim">{title}: </span>
+      {rows.map((r) => (
+        <span key={r.prompt} className={`badge mono ${rose(r) === wantRise ? "green" : "amber"}`}
+          title={rose(r) === wantRise ? good : bad}>
+          {JSON.stringify(r.prompt)} {percent(r.answer_before)} → {percent(r.answer_after)}
+        </span>
+      ))}
+    </div>
+  );
+};
 
 /** Heads and blocks of a Transformer: switch them off, see what matters, compare the text. */
 export const BlocksView: React.FC<{
@@ -52,6 +71,15 @@ export const BlocksView: React.FC<{
   // leaving the view or the model stops a training run after its current chunk
   useEffect(() => () => void (stop.current = true), []);
   const [fact, setFact] = useState<(FactResult & { prompt: string; answer: string }) | null>(null);
+  const [subject, setSubject] = useState("");
+  const [rewordings, setRewordings] = useState("");
+  const [trainOn, setTrainOn] = useState("");
+  const [tests, setTests] = useState("");
+  const [checks, setChecks] = useState("");
+
+  useEffect(() => {
+    api.getChecks(modelId).then((r) => setChecks(r.prompts.join("\n")), () => undefined);
+  }, [modelId]);
 
   useEffect(() => {
     api.getBlocks(modelId).then(
@@ -84,12 +112,20 @@ export const BlocksView: React.FC<{
       stop.current = false;
       let done = 0;
       let start = 0;
+      let testStart: number | null = null;
       try {
         while (done < rounds && !stop.current) {
-          const r = await api.teach(modelId, examples, Math.min(10, rounds - done), target, done > 0);
-          if (!done) start = r.loss_before;
+          const r = await api.teach(modelId, examples, Math.min(10, rounds - done), target, done > 0, undefined,
+            lines(tests));
+          if (!done) {
+            start = r.loss_before;
+            testStart = r.test_loss_before ?? null;
+          }
           done += r.steps;
           setProgress(`${done} of ${rounds} steps · loss ${start.toFixed(2)} → ${r.loss_after.toFixed(2)} (lower is better)` +
+            (testStart !== null && r.test_loss_after != null
+              ? ` · on the test sentences ${testStart.toFixed(2)} → ${r.test_loss_after.toFixed(2)}` : "") +
+            (r.held_out_kl != null ? ` · check sentences moved by ${r.held_out_kl.toFixed(3)}` : "") +
             (r.learned ? " · learned, so it stopped" : ""));
           if (r.learned) break;
         }
@@ -190,6 +226,10 @@ export const BlocksView: React.FC<{
         <button className="btn btn-sm btn-primary" disabled={!!busy || !prompt.trim()}>Compare text</button>
         <input className="input mono" style={{ width: 130 }} aria-label="Answer" placeholder="answer"
           value={answer} onChange={(e) => setAnswer(e.target.value)} />
+        <input className="input mono" style={{ width: 170 }} aria-label="Subject"
+          placeholder="subject, e.g. The Eiffel Tower"
+          title="What the fact is about. The edit keys on it, so sentences about other things stay the same."
+          value={subject} onChange={(e) => setSubject(e.target.value)} />
         <button type="button" className="btn btn-sm" disabled={!!busy || !prompt.trim()}
           title="Switches every head and block off one at a time to see which ones the answer depends on"
           onClick={() => ask("Scanning", async () => setScan(await api.scanBlocks(modelId, prompt, answer)))}>
@@ -198,7 +238,7 @@ export const BlocksView: React.FC<{
         <button type="button" className="btn btn-sm btn-warn" disabled={!!busy || !prompt.trim() || !answer.trim()}
           title="Edits one layer so the model completes the prompt with your answer. Undo puts it back."
           onClick={() => ask("Editing", () => change(async () => {
-            const result = await api.changeFact(modelId, prompt, answer);
+            const result = await api.changeFact(modelId, prompt, answer, subject.trim(), lines(rewordings), lines(trainOn));
             setFact({ ...result, prompt, answer });
             return result;
           }, "Fact changed. Undo puts it back."))}>
@@ -213,12 +253,25 @@ export const BlocksView: React.FC<{
             <span className="mono">{JSON.stringify(fact.prompt)}</span> → <span className="mono">{JSON.stringify(fact.answer)}</span>:
             chance {percent(fact.before)} → <b>{percent(fact.after)}</b> (block {fact.block}, {fact.steps} steps)
           </div>
-          <div className="dim">
-            {fact.controls.every((c) => c.was === c.now)
-              ? `None of the ${fact.controls.length} unrelated test prompts changed.`
-              : `Changed elsewhere: ${fact.controls.filter((c) => c.was !== c.now).map((c) => `"${c.prompt}"`).join(", ")}.`}
-            {" "}Related facts can still change too (the Eiffel Tower's city may move the Louvre's). Try one with Compare text.
-          </div>
+          {fact.warnings?.map((w) => <div key={w} className="warn-text">Warning: {w}</div>)}
+          {!!fact.kept_subjects?.length && (
+            <div className="dim">
+              Trained to stay unchanged (the subjects most like yours, so not measured below): {fact.kept_subjects.join(", ")}.
+            </div>
+          )}
+          <FactChecks title="Same sentence, other subjects" rows={fact.neighbours} wantRise={false}
+            good="The new answer did not spread here" bad="The new answer spread to this subject too" />
+          <div className="dim">Measured on subjects it never trained on: first ones just as like yours, then unrelated ones.</div>
+          <FactChecks title="Rewordings" rows={fact.rewordings} wantRise
+            good="The fact changed here too" bad="The fact did not carry over to this wording" />
+          {fact.checks && (
+            <div className="dim">
+              Held-out check sentences: {fact.checks.filter((c) => c.was !== c.now).length
+                ? `changed: ${fact.checks.filter((c) => c.was !== c.now).map((c) => `"${c.prompt}" (${c.was.trim()} → ${c.now.trim()})`).join(", ")}`
+                : `none of the ${fact.checks.length} changed their top word`}.
+              {" "}The {fact.controls.length} control sentences were kept in place on purpose, so they prove nothing.
+            </div>
+          )}
         </div>
       )}
 
@@ -248,6 +301,9 @@ export const BlocksView: React.FC<{
         <textarea className="input mono" rows={3} aria-label="Example sentences" value={lessons}
           placeholder="One sentence per line, written the way the model should say it"
           onChange={(e) => setLessons(e.target.value)} />
+        <textarea className="input mono" rows={2} aria-label="Test sentences" value={tests}
+          placeholder="Optional: test sentences it never trains on, to see whether it learned or only memorised"
+          onChange={(e) => setTests(e.target.value)} />
         <div className="row-wrap">
           <select className="select" aria-label="What to train" value={target}
             onChange={(e) => setTarget(e.target.value as "lora" | "parts")}>
@@ -269,6 +325,32 @@ export const BlocksView: React.FC<{
         <div className="dim">The model's own weights are not changed. Without a GPU, only small models are practical.</div>
       </details>
       {lora && partRow(lora)}
+
+      <details className="card blocks-teach">
+        <summary>Check sentences and rewordings</summary>
+        <div className="dim">
+          Held-out sentences that every measurement uses: the impact of a change, fact edits, training, circuits and
+          the sparse autoencoder. They are never trained on. Use sentences close to what you are studying.
+        </div>
+        <textarea className="input mono" rows={5} aria-label="Check sentences" value={checks}
+          onChange={(e) => setChecks(e.target.value)} />
+        <button type="button" className="btn btn-sm" disabled={!!busy || !lines(checks).length}
+          onClick={() => ask("Saving", async () => {
+            setChecks((await api.setChecks(modelId, lines(checks))).prompts.join("\n"));
+            notify(`${lines(checks).length} check sentences saved.`);
+          })}>
+          Save check sentences
+        </button>
+        <div className="dim">Rewordings of the fact, one per line: a real fact edit changes them too.</div>
+        <textarea className="input mono" rows={2} aria-label="Rewordings" value={rewordings}
+          placeholder="e.g. To see the Eiffel Tower, tourists travel to" onChange={(e) => setRewordings(e.target.value)} />
+        <div className="dim">
+          Also train on these phrasings, one per line, each with the subject. The edit then carries over to more
+          wordings. They are not measured, so keep your rewordings different.
+        </div>
+        <textarea className="input mono" rows={2} aria-label="Also train on" value={trainOn}
+          placeholder="e.g. The Eiffel Tower stands in the city of" onChange={(e) => setTrainOn(e.target.value)} />
+      </details>
 
       <PartCode blocks={positions} disabled={!!busy}
         onAdd={(block, where, code) => addPart(block,

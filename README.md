@@ -1,70 +1,406 @@
-# Local White-Box AI Workbench — Phase 3 Full-Stack
+# AI Workbench
 
-A 100% local, open-weight, white-box AI research workbench combining a **FastAPI + PyTorch** interpretability, surgery, and live architecture-editing backend with a **React 18 + TypeScript + Vite 5 + React Flow 11** dark UI.
+**A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to GPT-2.**
 
-## What's Included (Phase 1 + Phase 2 + Phase 3)
+AI Workbench lets you look inside a model, change any part of it, and measure what the change did. You can view layers, neurons and individual weights; edit them by hand; switch off attention heads or whole Transformer blocks; rewrite a fact the model knows; trace which components produce an answer; and save every variant as a branch you can return to. Everything runs on your own machine with open weights.
 
-### Phase 1 — Foundation & N-Model DAG
-- Built-in toy sandboxes (`xor_mlp`, `mod_add_mlp`), Hugging Face / GPT-2 causal LMs, and `.safetensors` / `.pt` overlays.
-- Semantic Zoom Viewer (`0 · Macro`, `1 · Heatmap`, `2 · Neuron/Edge`) with canonical `(out, in)` view for `nn.Linear` & `Conv1D`.
-- Parameter & structural surgery: direct weight/bias edits, edge muting, function-preserving skip wires, dormancy controls (`active`, `soft_mute`, `hard_zero`, `physical_slice`, Solo Mode), and read-only dormancy suggestions (`wanda`, `activation_freq`).
-- Two-level Delta Branching (SQLite + `safetensors` deltas + Graph Snapshots) with Windows-safe handle cleanup.
-- N-Model DAG Engine with aggregators (`passthrough`, `concat`, `mean`, `weighted_sum`), bounded feedback loops, LRU GPU offloading, and dirty-subgraph caching.
+It is built for researchers, students and engineers who want to *see* how a network works rather than treat it as a black box, and who want the numbers they get to hold up.
 
-### Phase 2 — Interpretability & Tracer Engine
-- Token/Sample × Neuron Tracer (`POST /models/{id}/trace/run`) with heatmap, one-click Token-to-Mute, and reverse lookups.
-- Flow & Logit Lens (attention matrices / Grad×Input saliency flow & direct readout trajectory).
-- Causal Activation Patching (`POST /models/{id}/trace/patch`) with layer and neuron recovery sweeps.
-- Contrastive Concept Scan & reversible hook-based concept steering vectors (`/steering/*`).
-- Micro-SAE sparse feature decomposition, Taylor-attribution circuit discovery with temporary faithfulness test, model comparison, Markdown reports persisted in SQLite (`trace_runs`), and `WS /ws/live`.
+- **Backend:** FastAPI + PyTorch + Hugging Face Transformers
+- **Frontend:** React 18 + TypeScript + Vite 5 + React Flow 11
+- **AI access:** a built-in MCP server, so Claude or another AI client can run experiments for you in plain English
 
-### Phase 3 — Synced `nn.Module` Code Editor, Precision, Bench & Export
-- **Synced `nn.Module` Code Editor** (`GET /models/{id}/arch/code`, top-bar **Code** tab): AST layer line-range sync with **Jump to Code** from both the Macro canvas and Inspector, plus `torch.fx.symbolic_trace` / module DAG fallback inspector.
-- **Isolated Dry-Run Validator** (`POST /models/{id}/arch/validate`): AST safety/syntax diagnostics + isolated subprocess meta/CPU shape & finiteness validator, color-coded architecture diff (`added` / `removed` / `shape_changed` / `unchanged`), and smart weight-transfer plan.
-- **Live Architecture Editing with Smart Weight Transfer** (`POST /models/{id}/arch/apply`, `/arch/revert`): `preserve`, function-preserving `net2net` widening, `slice`, `zero_pad`, and `zero_init` / `identity_if_square` / `keep_init` for new layers — with automatic snapshot rollback on runtime error or NaN/Inf.
-- **Branch Persistence for Architecture & Precision**: `commit_branch()` / `checkout_branch()` persist `arch_source`, full weights when modified, and `precision_map`.
-- **Sandboxed Surgery Script Runner** (`POST /models/{id}/script/run`): AST-whitelisted `session.*` replay runner with automatic rollback on failure or non-finite output.
-- **Reversible Per-Layer Mixed Precision** (`POST /models/{id}/precision`, `/precision/reset`): `FP32`, `BF16`, `INT8`, `INT4` quantization simulation backed by FP32 weight snapshots.
-- **Isolated Custom Op Benchmark** (`POST /models/{id}/bench/custom_op`): subprocess latency and numeric parity benchmark vs. `F.linear(x, w, b)`.
-- **Standalone Zero-Dependency Export** (`POST /models/{id}/export`, `GET /models/{id}/exports`, `GET /models/{id}/exports/{name}/download`): bundles `model_def.py`, weights (`.safetensors` or `.pt`), `config.json`, `infer.py`, `README.md`, and a downloadable `.zip`.
+---
 
-## Quick Start
+## Contents
 
-### Windows (PowerShell)
-**Terminal 1 — Backend**
-```powershell
-Expand-Archive -Path .\ai-workbench-phase3-full.zip -DestinationPath . -Force
-cd .\ai-workbench\backend
+- [Highlights](#highlights)
+- [What you can do](#what-you-can-do)
+- [Built-in models](#built-in-models)
+- [Getting started](#getting-started)
+- [Can I trust the numbers?](#can-i-trust-the-numbers)
+- [Let an AI drive the workbench (MCP)](#let-an-ai-drive-the-workbench-mcp)
+- [Architecture](#architecture)
+- [Configuration](#configuration)
+- [API](#api)
+- [Project structure](#project-structure)
+- [Testing](#testing)
+- [Known limitations](#known-limitations)
+- [Methods and references](#methods-and-references)
+- [Contributing](#contributing)
+- [License](#license)
+
+---
+
+## Highlights
+
+- **Every number is reachable.** Zoom from a model's layers to a heatmap of one layer's weights, to a table with one row per neuron, and edit any value.
+- **Transformer surgery.** Switch heads, blocks, attention, MLPs and normalisations on and off; move, copy or delete blocks; replace attention with an LSTM or GRU and train it to imitate; resize the context, width, heads, MLP or vocabulary.
+- **Fact editing with leak checks.** Change what a model answers for a subject, then see whether the edit spread to similar subjects it never trained on.
+- **Interpretability tools.** Neuron tracing, logit lens, causal activation patching, concept steering, sparse autoencoders and circuit discovery, each compared against a fair baseline.
+- **Nothing is lost.** Undo, named branches, snapshots and automatic rollback on failure.
+- **Honest measurement.** Side effects are measured on held-out sentences, circuits are compared with random circuits of the same size, and every result says how many prompts it comes from.
+- **Experiment log.** Every change is recorded with its inputs and results, and can be downloaded as a Markdown report with library versions and GPU.
+- **Built-in guidance.** A 36-page spotlight tutorial that points at each part of the screen, plus chapter-by-chapter documentation.
+
+---
+
+## What you can do
+
+The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loaded models stay loaded.
+
+### 1 · Model: see and change one model
+
+- **Semantic zoom:** `0 · Macro` (layers as boxes), `1 · Heatmap` (one square per weight, with statistics), `2 · Neuron / Edge` (every weight and bias in a table).
+- **Neuron view:** inputs, hidden neurons and outputs as circles; hover to isolate connections, click a line to change that one weight.
+- **Try an input** and see every layer's values; **inject** a value into any neuron or **read** any neuron's value.
+- **Direct edits:** set, soft-mute (reversible), hard-zero or restore any weight or bias.
+- **Neurons:** switch neurons off (`soft_mute`, `hard_zero`, `physical_slice`, Solo mode), and get read-only suggestions of which ones matter least (`wanda`, activation frequency).
+- **Arrows between layers:** change their strength, prune the weakest connections, cut, bypass a layer, or insert a new layer on the arrow (it starts as an identity, so the output does not change).
+- **Grow the model:** add inputs, outputs and neurons to any layer; add skip connections.
+- **Mixed precision:** simulate `FP32`, `BF16`, `INT8` or `INT4` per layer, reversibly.
+- **Pictures and memory:** a CNN with an 8×8 drawing grid and feature maps; LSTM and GRU models shown unit by unit over time.
+
+### Language models (GPT-2 and Llama-style models)
+
+- **Blocks view:** every Transformer block and attention head; switch any of them off and compare the original and edited text side by side.
+- **Inside a block:** switch attention, the MLP or each normalisation off, or swap the activation function.
+- **Reorganise:** move, copy and delete blocks.
+- **Add parts:** adapters and other parts with a strength slider, or your own PyTorch code (checked by a safety filter).
+- **Replace parts:** put an LSTM or GRU, or your own code, in place of attention or the MLP, and train it to imitate the original.
+- **Resize:** context length, width, number of heads, MLP size and vocabulary; new words start as the average word.
+- **Change a fact:** a rank-one edit to one MLP layer, keyed on the subject you name (see [below](#can-i-trust-the-numbers)).
+- **Teach it:** LoRA training on your own example sentences, scored on separate test sentences.
+- **Hugging Face:** search and load any open-weight causal language model, or a local folder.
+
+### 2 · Tracer: find out why
+
+- **Neuron tracer:** which neurons react to which token or sample, with one-click muting.
+- **Flow and logit lens:** attention and gradient×input saliency, and what each layer would predict.
+- **Causal activation patching:** which layer (and which neurons) carries the difference between a clean and a corrupted prompt; patch every position or only the last word; average over several prompt pairs.
+- **Contrastive concept scan and steering vectors:** find a direction for a concept and push the model along it, reversibly.
+- **Sparse autoencoder:** decompose a layer into sparse features, with explained variance on held-out tokens.
+- **Circuit discovery:** Taylor attribution of edges, tested by ablation against a random circuit of the same size and on held-out prompts.
+- **Model comparison and reports:** per-layer weight differences, and Markdown reports saved with each run.
+
+### 3 · Code: the same model as Python
+
+- The model as an editable `nn.Module`, synced with the canvas (**Jump to Code**).
+- **Validate** before applying: syntax and safety checks, and a dry run in a separate process that checks shapes and finite outputs.
+- **Apply** with smart weight transfer (`preserve`, Net2Net widening, `slice`, `zero_pad`, and identity or zero initialisation for new layers); it rolls back automatically on errors or NaN/Inf.
+- **Scripts:** replay a list of `session.*` changes in a sandbox, with rollback.
+- **Benchmarks:** time a custom operation against `F.linear` and check it gives the same numbers.
+- **Export:** a standalone package with `model_def.py`, weights (`.safetensors` or `.pt`), `config.json`, `infer.py` and a README, also as a `.zip`.
+
+### 4 · Graph: wire models together
+
+- Connect several models in a graph, with aggregators (`passthrough`, `concat`, `mean`, `weighted_sum`) and bounded feedback loops.
+- Run the whole graph and see how a change in one model spreads to the others.
+- Least-recently-used GPU offloading, and caching of the parts of the graph that did not change.
+
+### 5 · Bridge: combine models
+
+- Merge models of the same shape with `linear`, `soup`, `slerp`, `task_arithmetic`, `ties` or `dare`.
+- A compatibility check that warns when two models were trained separately, because averaging their weights rarely works.
+- Strategy cards that recommend how to combine two models, and a latent-projection micro-benchmark.
+
+### Keeping your work
+
+- **Undo** (`Ctrl+Z`) takes back the last change; up to 10 steps are kept, fewer for large models when memory is short.
+- **Delta branches:** commit the current state under a name and switch between versions. Branches store only what changed, in SQLite plus `safetensors`.
+- **Graph snapshots** and saved layouts.
+- **Unload** a model (✕ in the left panel) to free its CPU and GPU memory. The status bar shows GPU memory in use.
+
+---
+
+## Built-in models
+
+| Key | Model | Hardware |
+|---|---|---|
+| `xor_mlp` | XOR toy MLP (2 → 6 → 6 → 1) | CPU, instant |
+| `mod_add_mlp` | Modular-addition MLP (10 → 16 → 16 → 5) | CPU, instant |
+| `cnn_shapes` | CNN: 8×8 pictures → line / cross / square | CPU, a few seconds |
+| `lstm_recall` | LSTM: remember the first of six 0/1 values | CPU, instant |
+| `gru_recall` | GRU: remember the first of six 0/1 values | CPU, instant |
+| `gpt2` | GPT-2 Small (~124M parameters) | CPU, or a GPU with 4–8 GB |
+
+It can also load any open-weight causal language model from Hugging Face or a local folder (`source_type: "huggingface"`), and `.safetensors` / `.pt` weight overlays. Language-model features are tested with GPT-2 Small and SmolLM2-360M (a Llama-style model).
+
+---
+
+## Getting started
+
+### Prerequisites
+
+- **Python 3.10+** (developed on 3.14)
+- **Node.js 18+**
+- **Optional:** an NVIDIA GPU with CUDA for language models. Developed on an RTX 3060 Laptop GPU (6 GB); the toy models run instantly on CPU.
+
+### 1. Backend
+
+```bash
+git clone https://github.com/realbhavya/AI-Research-Workbench.git ai-workbench
+cd ai-workbench/backend
+
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+# Windows:      .venv\Scripts\activate
+# macOS/Linux:  source .venv/bin/activate
+
 pip install -r requirements.txt
-python verify_phase1.py
-python verify_phase2.py
-python verify_phase3.py
-uvicorn app.main:app --reload --port 8000
 ```
-**Terminal 2 — Frontend (Node.js 18+)**
-```powershell
-cd .\ai-workbench\frontend
+
+`pip install -r requirements.txt` installs the CPU build of PyTorch on most systems. For a GPU, install the CUDA build first, using the command for your system from [pytorch.org](https://pytorch.org/get-started/locally/), then install the requirements.
+
+Start the API:
+
+```bash
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### 2. Frontend
+
+In a second terminal:
+
+```bash
+cd ai-workbench/frontend
 npm install
-npm run build
 npm run dev
 ```
 
-### macOS / Linux
-```bash
-# Terminal 1 — Backend
-unzip ai-workbench-phase3-full.zip
-cd ai-workbench/backend
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python verify_phase1.py && python verify_phase2.py && python verify_phase3.py
-uvicorn app.main:app --reload --port 8000
+Open **http://localhost:5173**. The API's interactive docs are at **http://127.0.0.1:8000/docs**.
 
-# Terminal 2 — Frontend
-cd ai-workbench/frontend
-npm install && npm run build && npm run dev
+### 3. First steps
+
+1. Click **Tutorial → Run the walkthrough** for a guided tour of every feature, or **Load** to pick a model.
+2. Load **XOR toy MLP**, type `1, 0` into **Try an input**, and press **Run**.
+3. Double-click a layer to see its weights; click one and change it; press **Undo**.
+4. Load **GPT-2 Small**, open **Blocks**, switch off a head and press **Compare text**.
+
+### Access token
+
+Every API call and the live WebSocket need the header `X-Workbench-Token`, so no other program or web page on your machine can drive the backend. The token is created on first start in `workspace/.token` (or set `WB_TOKEN`). The Vite dev server and the MCP server read the same file and send it for you. In Swagger, paste the token under **Authorize**. Only `/health` and the docs are open without it.
+
+---
+
+## Can I trust the numbers?
+
+A model-editing tool can easily produce numbers that look good and mean little. The workbench is designed to avoid the common traps, and to say so when a result is weak.
+
+| Tool | What it does to stay honest |
+|---|---|
+| **Impact of any change** | Measured on **held-out check sentences** that are never trained on, reported as mean ± spread with the worst sentence. Set your own under **Blocks → Check sentences and rewordings** or with `POST /models/{id}/checks`. |
+| **Change a fact** | Keyed on the **subject** you name. It is trained to leave the same sentence unchanged for the 26 subjects the model sees as most like yours, and **reports leaks on subjects it never trained on**, the most similar first, in the original sentence and in your rewordings. Add 1–3 phrasings under **Also train on** so the fact carries over to other wordings. Warns when the edit leaks or a check sentence changes. |
+| **Teach** | Reports loss on separate **test sentences** next to the training loss, and drift on the check sentences. |
+| **Activation patching** | Refuses prompts of different token lengths, compares the two answers you name, averages over several prompt pairs, and can patch only the last word (patching every position mostly shows where the subject is). |
+| **Circuit discovery** | Always compared with a **random circuit of the same size**; scored over several prompts of one task, with every 4th held out; edges scored for the ablation used (mean ablation by default); below 35% of edges it prunes in rounds. Says plainly when a circuit does not beat chance. |
+| **Sparse autoencoder** | Never uses more features than training samples, and reports explained variance on **held-out tokens**. |
+| **Toy models** | Labelled as scored on their training data, which for them is every possible input. |
+| **Merging** | Warns when two models were trained separately. |
+
+Example from GPT-2 Small (each edit takes about 2 seconds on a laptop GPU): moving the Eiffel Tower to *Rome* raised *Rome* for the closest held-out subject, the Statue of Liberty, only from 3.5% to 5–7%, and left the Louvre unchanged. Editing Michael Jordan's sport to *golf* moved Larry Bird from 7.6% to 9.9%. Neither edit was flagged as a leak. With two extra phrasings under **Also train on**, a held-out rewording of the edited fact went from 0.6% to 98%.
+
+---
+
+## Let an AI drive the workbench (MCP)
+
+`backend/mcp_server.py` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Connect an AI client to it and ask in plain English, for example *"load GPT-2, switch off block 0 and show me how the text changes"*. The AI loads models, changes them, runs them and reports the results, while the browser updates live.
+
+- **Every backend action is a tool.** About 80 tools are generated from the backend's own OpenAPI schema, so new endpoints appear automatically.
+- **It starts the app** if it isn't running (backend, UI and a browser tab), and stops only what it started when the client disconnects.
+- **It guides the AI to measure honestly:** set check sentences, give a subject and rewordings, use several prompts, and report baselines.
+- **Large results** (over 40k characters) are saved to `workspace/mcp_results/`, and the AI gets a preview and the file path.
+
+**Claude Code:** the repository's `.mcp.json` sets it up; approve the `workbench` server when asked. From anywhere else:
+
+```bash
+claude mcp add workbench -- "<repo>/backend/.venv/Scripts/python.exe" "<repo>/backend/mcp_server.py"
 ```
 
-- **Workbench UI:** http://localhost:5173
-- **Swagger API Docs:** http://127.0.0.1:8000/ (redirects to `/docs`)
+**Claude Desktop, Cursor and other clients:**
+
+```json
+{
+  "mcpServers": {
+    "workbench": {
+      "command": "<repo>/backend/.venv/Scripts/python.exe",
+      "args": ["<repo>/backend/mcp_server.py"]
+    }
+  }
+}
+```
+
+On macOS and Linux the interpreter is `<repo>/backend/.venv/bin/python`.
+
+> **Security:** a connected AI has the same powers as the UI, including the code editor and scripts (behind the safety filter). Connect only AI clients you trust.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Browser UI<br/>React + React Flow"] -->|"/api, /ws"| Vite["Vite dev server<br/>adds the access token"]
+    Vite --> API["FastAPI backend<br/>token check · per-model locks · experiment log"]
+    AI["AI client<br/>Claude, Cursor, ..."] -->|stdio| MCP["mcp_server.py"]
+    MCP -->|HTTP + token| API
+    API --> Engine["Engine<br/>runtime · llm · facts · teach · tracer<br/>architect · graph · merger · bridge"]
+    Engine --> Torch["PyTorch + Transformers<br/>CPU / CUDA"]
+    API --> Store[("workspace/<br/>SQLite · safetensors deltas · exports")]
+    API -.->|"live events"| UI
+```
+
+- **Requests on one model take turns**, so the browser and an AI cannot edit it at the same time, while other models stay free. Loading, graphs and merging wait for every model.
+- **Changes are undoable:** each change snapshots the model state and restores it if anything fails, including running out of GPU memory, which returns a clear `503` message.
+- **Everything is local.** Models come from Hugging Face or your disk; nothing is sent elsewhere.
+
+---
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WB_TOKEN` | contents of `workspace/.token` | API access token |
+| `WB_WORKSPACE` | `./workspace` | Where branches, the SQLite store, exports and logs are kept |
+| `WB_URL` | `http://127.0.0.1:8000` | Backend address used by the MCP server (it only auto-starts the UI with the default) |
+
+The Vite dev server proxies `/api` and `/ws` to `127.0.0.1:8000`.
+
+---
+
+## API
+
+The full, interactive reference is at **http://127.0.0.1:8000/docs**. Main groups:
+
+| Group | Examples |
+|---|---|
+| Models | `GET /models/catalog`, `POST /models/load`, `GET /models`, `DELETE /models/{id}` |
+| Inspect and run | `GET /models/{id}/graph`, `POST /models/{id}/infer`, `POST /models/{id}/eval` |
+| Edit | `POST /models/{id}/surgery/edit`, `/surgery/edge`, `/surgery/link`, `/surgery/layer/insert`, `/precision`, `/undo` |
+| Language models | `GET /models/{id}/blocks`, `POST /models/{id}/blocks/fact`, `/blocks/teach`, `/blocks/resize`, `/blocks/generate` |
+| Measurement | `GET`/`POST /models/{id}/checks` |
+| Tracer | `POST /models/{id}/trace/run`, `/trace/patch`, `/trace/sae`, `/trace/circuit`, `/steering/*` |
+| Code | `GET /models/{id}/arch/code`, `POST /models/{id}/arch/validate`, `/arch/apply`, `/script/run`, `/export` |
+| Branches | `POST /models/{id}/branches/commit`, `/branches/checkout` |
+| Graphs and merging | `/graphs/*`, `POST /graphs/{id}/merge`, `POST /bridge/recommend` |
+| Hugging Face | `GET /hf/search`, `GET /hf/info` |
+| Experiment log | `GET /experiments`, `GET /experiments/report` |
+| Live updates | `WS /ws/live` (pass the token as `?token=`) |
+
+Example:
+
+```bash
+TOKEN=$(cat workspace/.token)
+curl -s -X POST http://127.0.0.1:8000/models/load \
+  -H "X-Workbench-Token: $TOKEN" -H "Content-Type: application/json" \
+  -d '{"model_key": "xor_mlp", "model_id": "xor", "device": "cpu"}'
+```
+
+---
+
+## Project structure
+
+```
+ai-workbench/
+├── backend/
+│   ├── app/
+│   │   ├── main.py            # FastAPI app: routes, token check, locks, experiment log
+│   │   ├── schemas.py         # request models
+│   │   ├── hf_routes.py       # Hugging Face search and info
+│   │   ├── phase4_routes.py   # merging and bridge routes
+│   │   ├── models/toy.py      # built-in toy, CNN, LSTM and GRU models
+│   │   └── engine/
+│   │       ├── runtime.py     # model sessions and their state
+│   │       ├── llm.py         # Transformer blocks, heads and parts
+│   │       ├── facts.py       # fact editing with leak checks
+│   │       ├── teach.py       # LoRA and imitation training
+│   │       ├── tracer.py      # tracing, patching, SAE, circuits
+│   │       ├── architect.py   # code editing, weight transfer, undo
+│   │       ├── diff.py        # before/after impact measurement
+│   │       ├── graph.py       # multi-model graphs
+│   │       ├── merger.py      # model merging
+│   │       ├── bridge.py      # strategy cards, offloading
+│   │       └── store.py       # SQLite store, branches, experiment log
+│   ├── mcp_server.py          # MCP server for AI clients
+│   ├── requirements.txt
+│   └── verify_*.py            # self-checks (see Testing)
+├── frontend/
+│   └── src/
+│       ├── App.tsx            # layout, tabs, live updates
+│       ├── api.ts, types.ts   # typed API client
+│       ├── tutorial.ts        # the spotlight walkthrough
+│       ├── docs.ts            # chapter documentation
+│       └── components/        # canvases, panes, tutorial, help
+├── verify_ui.py               # browser checks (Playwright)
+├── .mcp.json                  # MCP setup for Claude Code
+└── workspace/                 # created at run time; not for version control
+```
+
+---
+
+## Testing
+
+Each part of the system has a self-check script. Run them from `backend/` with the virtual environment active:
+
+| Script | Covers |
+|---|---|
+| `python verify_phase1.py` | Loading, zoom, surgery, branches, graphs |
+| `python verify_phase2.py` | Tracer, patching, steering, SAE, circuits, reports |
+| `python verify_phase3.py` | Code editor, validation, weight transfer, precision, export |
+| `python verify_phase4.py` | Merging, strategy cards, offloading |
+| `python verify_fixes.py` | Language-model surgery, fact editing and leak checks, honest measurement, locks, GPU-memory errors, and regressions |
+| `python verify_mcp.py` | The MCP server end to end, on its own port and scratch workspace |
+| `python ../verify_ui.py` | The UI in a real browser (needs both servers running and `pip install playwright && playwright install chromium`) |
+
+The frontend type-checks and builds with `npm run build`.
+
+---
+
+## Known limitations
+
+- **Fact edits** are a simplified rank-one method, not full ROME or MEMIT. Very close subjects can still shift slightly, and wordings that put the subject in a different place only carry over if you train on more phrasings.
+- **Circuits** found from a single prompt describe that sentence, not the task; give several prompts.
+- **GPU memory:** two large jobs at once can fill a small GPU. The request then fails with a clear message, and undoable changes are rolled back.
+- **Language-model features** are tested with GPT-2 Small and SmolLM2-360M; other architectures may need small adjustments.
+- **Code execution:** the code editor, scripts and custom parts run Python on your machine behind an AST safety filter. Treat the app as a local tool and do not expose it to a network.
+- **Single user:** the app is designed to run locally for one person.
+
+---
+
+## Methods and references
+
+- Fact editing follows the idea of **ROME**: Meng et al., *Locating and Editing Factual Associations in GPT*, NeurIPS 2022.
+- **Activation patching / causal tracing**, as in Meng et al. (2022) and Wang et al., *Interpretability in the Wild*, 2022.
+- **Sparse autoencoders** for features: Bricken et al., *Towards Monosemanticity*, Anthropic, 2023.
+- **Logit lens**: nostalgebraist, 2020.
+- **Net2Net** function-preserving widening: Chen et al., ICLR 2016.
+- **LoRA**: Hu et al., ICLR 2022.
+- **Merging:** model soups (Wortsman et al., 2022), task arithmetic (Ilharco et al., 2023), TIES-Merging (Yadav et al., 2023), DARE (Yu et al., 2023).
+- **Pruning scores** (`wanda`): Sun et al., *A Simple and Effective Pruning Approach for LLMs*, 2023.
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome. By opening a pull request you agree that your contribution may be distributed under this project's [license](#license), including under any permission the author grants to others. Before opening a pull request:
+
+1. Run the `verify_*.py` scripts that cover your change, and `npm run build` for frontend changes.
+2. Add a check to the matching script for any new behaviour.
+3. Keep results honest: a new measurement should report its baseline and how many prompts it comes from.
+
+---
+
+## License
+
+**Free for personal use. Commercial use and any use by an organisation need permission.**
+
+AI Workbench is released under the [AI Research Workbench Personal Use License 1.0](LICENSE), adapted from the PolyForm Noncommercial License 1.0.0.
+
+| Use | Allowed? |
+|---|---|
+| An individual using, studying, changing or sharing it for personal, non-commercial purposes (learning, research, hobby projects) | Yes, free |
+| Any commercial use: in a product or service, for paid or client work, or selling it | Only with written permission |
+| Any use by or for an organisation: companies, universities, schools, labs, charities, government bodies | Only with written permission |
+
+Copies and changed versions you share must keep the same license and the copyright notice. To ask for permission, contact [@realbhavya](https://github.com/realbhavya).
+
+This is a source-available license, not an open-source one: it limits who may use the software and for what.
