@@ -2,6 +2,22 @@
 
 **A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to GPT-2.**
 
+<p align="center">
+  <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white"></a>
+  <a href="https://pytorch.org/"><img alt="PyTorch 2.3+" src="https://img.shields.io/badge/PyTorch-2.3%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
+  <a href="https://developer.nvidia.com/cuda-toolkit"><img alt="CUDA optional" src="https://img.shields.io/badge/CUDA-optional-76B900?logo=nvidia&logoColor=white"></a>
+  <a href="https://huggingface.co/docs/transformers"><img alt="Hugging Face Transformers" src="https://img.shields.io/badge/Hugging%20Face-Transformers-FFD21E?logo=huggingface&logoColor=black"></a>
+  <a href="https://fastapi.tiangolo.com/"><img alt="FastAPI 0.115+" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white"></a>
+  <a href="https://react.dev/"><img alt="React 18" src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black"></a>
+  <a href="https://www.typescriptlang.org/"><img alt="TypeScript 5" src="https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white"></a>
+  <a href="https://vite.dev/"><img alt="Vite 5" src="https://img.shields.io/badge/Vite-5-646CFF?logo=vite&logoColor=white"></a>
+</p>
+<p align="center">
+  <a href="#let-an-ai-drive-the-workbench-mcp"><img alt="MCP server" src="https://img.shields.io/badge/MCP-server-6E56CF?logo=modelcontextprotocol&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License: personal use only" src="https://img.shields.io/badge/license-personal%20use%20only-orange"></a>
+  <a href="https://github.com/realbhavya/AI-Research-Workbench/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/realbhavya/AI-Research-Workbench"></a>
+</p>
+
 AI Workbench lets you look inside a model, change any part of it, and measure what the change did. You can view layers, neurons and individual weights; edit them by hand; switch off attention heads or whole Transformer blocks; rewrite a fact the model knows; trace which components produce an answer; and save every variant as a branch you can return to. Everything runs on your own machine with open weights.
 
 It is built for researchers, students and engineers who want to *see* how a network works rather than treat it as a black box, and who want the numbers they get to hold up.
