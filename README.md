@@ -10,8 +10,8 @@ It is built for researchers, students and engineers who want to *see* how a netw
 - **Frontend:** React 18 + TypeScript + Vite 5 + React Flow 11
 - **AI access:** a built-in MCP server, so Claude or another AI client can run experiments for you in plain English
 
-![GPT-2 Small with three attention heads switched off: the original and edited text side by side, with the change in each next-word probability](docs/screenshots/gpt2_blocks.png)
-<p align="center"><sub>GPT-2 Small with three attention heads switched off (✕): the original and edited continuations side by side.</sub></p>
+![Demo: running an input through a tiny network, hovering a neuron, skipping block 4 of GPT-2 so it answers Paris, and reading the logit lens](docs/screenshots/demo.gif)
+<p align="center"><sub>30-second tour: run a tiny network, inspect its neurons, skip one block of GPT-2 (it then answers "Paris"), and see where the answer forms with the logit lens.</sub></p>
 
 ---
 
@@ -59,6 +59,9 @@ It is built for researchers, students and engineers who want to *see* how a netw
 | **Tracer:** activations of every layer, per token | **Logit lens:** what each block of GPT-2 would predict ("France" appears at block 9) |
 | ![The XOR model as editable PyTorch code](docs/screenshots/code.png) | ![Three models joined in a graph, with an aggregator and the result of a run](docs/screenshots/graph.png) |
 | **Code:** the model as an editable `nn.Module`, with validation and rollback | **Graph:** wire models together and run them as one |
+
+![GPT-2 Small with three attention heads switched off: the original and edited text side by side, with the change in each next-word probability](docs/screenshots/gpt2_blocks.png)
+<p align="center"><sub>Blocks view: GPT-2 Small with three attention heads switched off (✕), original and edited continuations side by side.</sub></p>
 
 ![The spotlight tutorial pointing at the Layers button, with step-by-step instructions](docs/screenshots/tutorial.png)
 <p align="center"><sub>The built-in tutorial dims the screen and points at each control as it explains it.</sub></p>
