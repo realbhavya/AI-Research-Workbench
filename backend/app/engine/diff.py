@@ -289,16 +289,42 @@ def run_eval_diff(
         def base_of(t: str, generate: bool) -> Dict[str, Any]:
             key = f"{t}::{max_new_tokens if generate else 0}::{seed}"
             if key not in session._eval_base_cache:
-                ids_cpu = session.base_tokenizer(t, return_tensors="pt")["input_ids"]  # the original only knows its own words
-                torch.manual_seed(seed)
-                out, acts = _capture_activations(session.base_model, session.layer_names,
-                                                 lambda: session.base_model(ids_cpu, labels=ids_cpu))
-                entry = {"logits": out.logits[0, -1].detach().cpu().float(), "loss": float(out.loss.item()), "acts": acts}
-                if generate:
-                    with torch.no_grad():
-                        gen = session.base_model.generate(ids_cpu, max_new_tokens=max_new_tokens, do_sample=False,
-                                                          pad_token_id=tok.pad_token_id)
-                    entry["text"] = tok.decode(gen[0], skip_special_tokens=True)
+                shared = (
+                    session.base_model is session.active_model
+                    or (
+                        weight_diag["total_l2_delta"] == 0.0
+                        and not session.slices
+                        and not session.inserts
+                        and not session.precision_map
+                        and not session.edge_soft_mutes
+                    )
+                )
+                if shared:
+                    ids_b = session.base_tokenizer(t, return_tensors="pt")["input_ids"].to(dev)
+                    session._clear_hooks()
+                    try:
+                        torch.manual_seed(seed)
+                        out, acts = _capture_activations(session.active_model, session.layer_names,
+                                                         lambda: session.active_model(ids_b, labels=ids_b))
+                        entry = {"logits": out.logits[0, -1].detach().cpu().float(), "loss": float(out.loss.item()), "acts": acts}
+                        if generate:
+                            with torch.no_grad():
+                                gen = session.active_model.generate(ids_b, max_new_tokens=max_new_tokens, do_sample=False,
+                                                                    pad_token_id=tok.pad_token_id)
+                            entry["text"] = tok.decode(gen[0], skip_special_tokens=True)
+                    finally:
+                        session._install_hooks()
+                else:
+                    ids_cpu = session.base_tokenizer(t, return_tensors="pt")["input_ids"]  # the original only knows its own words
+                    torch.manual_seed(seed)
+                    out, acts = _capture_activations(session.base_model, session.layer_names,
+                                                     lambda: session.base_model(ids_cpu, labels=ids_cpu))
+                    entry = {"logits": out.logits[0, -1].detach().cpu().float(), "loss": float(out.loss.item()), "acts": acts}
+                    if generate:
+                        with torch.no_grad():
+                            gen = session.base_model.generate(ids_cpu, max_new_tokens=max_new_tokens, do_sample=False,
+                                                              pad_token_id=tok.pad_token_id)
+                        entry["text"] = tok.decode(gen[0], skip_special_tokens=True)
                 session._eval_base_cache[key] = entry
             return session._eval_base_cache[key]
 

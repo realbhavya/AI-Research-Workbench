@@ -261,7 +261,10 @@ export const MultiModelCanvas: React.FC<Props> = ({
   const [collapseGroups, setCollapseGroups] = useState(false);
   const [inputsJson, setInputsJson] = useState('{"in1": [1.0, 0.0]}');
   const [dirtyIds, setDirtyIds] = useState("");
-  const [newGraphId, setNewGraphId] = useState("ens3");
+  const [newGraphId, setNewGraphId] = useState(activeGraphId || "");
+  useEffect(() => {
+    setNewGraphId(activeGraphId || "");
+  }, [activeGraphId]);
   const [nodeId, setNodeId] = useState("");
   const [nodeKind, setNodeKind] = useState<GraphNodeKind>("model");
   const [nodeModelId, setNodeModelId] = useState("");
@@ -683,11 +686,12 @@ export const MultiModelCanvas: React.FC<Props> = ({
         <div className="row-wrap">
           <select
             className="select mono"
-            style={{ width: 135 }}
+            style={{ minWidth: 165, width: "auto" }}
             value={activeGraphId}
             onChange={(e) => {
               history.current = [];
               setDraft(null);
+              setNewGraphId(e.target.value);
               onActiveGraphChange(e.target.value);
             }}
           >
@@ -698,6 +702,25 @@ export const MultiModelCanvas: React.FC<Props> = ({
               </option>
             ))}
           </select>
+          {activeGraphId && (
+            <button
+              className="btn btn-sm btn-danger"
+              title={`Delete graph '${activeGraphId}'`}
+              onClick={async () => {
+                try {
+                  await api.deleteGraph(activeGraphId);
+                  setLastRun(null);
+                  setCompat(null);
+                  await onGraphsUpdated();
+                  notify(`Deleted graph '${activeGraphId}'.`);
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : String(err), true);
+                }
+              }}
+            >
+              Delete
+            </button>
+          )}
           <button className="btn btn-sm btn-primary" onClick={loadDemo3Model}>
             Load 3-Model Demo
           </button>
@@ -779,11 +802,11 @@ export const MultiModelCanvas: React.FC<Props> = ({
         />
       </div>
 
-      <div className="canvas-body" style={{ display: "grid", gridTemplateColumns: compat || lastRun ? "1fr 270px" : "1fr" }}>
-        <div style={{ position: "relative", minHeight: 0, height: "100%" }}>
+      <div className="canvas-body" style={{ display: "grid", gridTemplateColumns: compat || lastRun ? "minmax(0, 1fr) 290px" : "1fr" }}>
+        <div style={{ position: "relative", minHeight: 0, minWidth: 0, height: "100%", overflow: "hidden" }}>
           {currentGraph ? (
             <DagGraph
-              key={`${currentGraph.graph_id}-${collapseGroups}-${layoutVersion}`}
+              key={`${currentGraph.graph_id}-${collapseGroups}-${layoutVersion}-${Boolean(compat || lastRun)}`}
               nodes={rfData.nodes}
               edges={rfData.edges}
               editable={!collapseGroups}

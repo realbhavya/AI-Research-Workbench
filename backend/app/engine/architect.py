@@ -873,7 +873,8 @@ def _smart_transfer_weights(
 
 def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
     session._clear_hooks()
-    model_copy = copy.deepcopy(session.active_model).to("cpu")
+    # Quantized models share base_model/active_model and only undo hooks/metadata/LoRA parts.
+    model_copy = None if session.is_quantized else copy.deepcopy(session.active_model).to("cpu")
     session._install_hooks()
     return {
         "active_model": model_copy,
@@ -894,7 +895,12 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
         "additions": copy.deepcopy(session.additions),
         "parts": dict(session.parts),
         "steering_vectors": {
-            k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
+            k: {
+                "vector": v["vector"].clone(),
+                "alpha": float(v["alpha"]),
+                "label": str(v["label"]),
+                "mode": str(v.get("mode", "add")),
+            }
             for k, v in session.steering_vectors.items()
         },
         "precision_map": dict(session.precision_map),
@@ -907,7 +913,8 @@ def _snapshot_session_state(session: ModelSession) -> Dict[str, Any]:
 def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session._clear_hooks()
     # every caller drops the snapshot afterwards, so use it directly: a copy would double the memory
-    session.active_model = snap["active_model"].to(session.device).eval()
+    if snap["active_model"] is not None:
+        session.active_model = snap["active_model"].to(session.device).eval()
     session.layer_names = list(snap["layer_names"])
     session.paired_next = copy.deepcopy(snap["paired_next"])
     session.orig_out_map = copy.deepcopy(snap["orig_out_map"])
@@ -924,7 +931,12 @@ def _restore_session_state(session: ModelSession, snap: Dict[str, Any]) -> None:
     session.additions = copy.deepcopy(snap["additions"])
     session.parts = dict(snap["parts"])
     session.steering_vectors = {
-        k: {"vector": v["vector"].clone(), "alpha": float(v["alpha"]), "label": str(v["label"])}
+        k: {
+            "vector": v["vector"].clone(),
+            "alpha": float(v["alpha"]),
+            "label": str(v["label"]),
+            "mode": str(v.get("mode", "add")),
+        }
         for k, v in snap["steering_vectors"].items()
     }
     session.precision_map = dict(snap["precision_map"])
@@ -1185,7 +1197,11 @@ def undoable(session: ModelSession) -> Iterator[None]:
         _restore_session_state(session, snap)
         raise
     # Snapshots hold a full model copy (in CPU memory), so keep as many as fit in the budget.
-    size = sum(p.numel() * p.element_size() for p in snap["active_model"].parameters())
+    size = (
+        1
+        if snap["active_model"] is None
+        else sum(p.numel() * p.element_size() for p in snap["active_model"].parameters())
+    )
     keep = max(1, min(10, min(UNDO_BUDGET_BYTES, _free_ram() // 2) // max(1, size)))
     session.undo_stack.append(snap)
     del session.undo_stack[:-keep]
@@ -1468,6 +1484,7 @@ def export_standalone_package(
                 "vector": v["vector"].detach().cpu().float().tolist(),
                 "alpha": float(v["alpha"]),
                 "label": str(v.get("label", "concept")),
+                "mode": str(v.get("mode", "add")),
             }
             for k, v in session.steering_vectors.items()
         },
@@ -1594,7 +1611,11 @@ def export_standalone_package(
         '                    t = t + c["alpha"] * F.linear(src, w)',
         '        steer = cfg.get("steering_vectors", {}).get(layer)',
         '        if steer and len(steer["vector"]) == t.shape[-1]:',
-        '            t = t + steer["alpha"] * torch.tensor(steer["vector"])',
+        '            v = torch.tensor(steer["vector"], device=t.device, dtype=t.dtype)',
+        '            if steer.get("mode") == "ablate":',
+        '                t = t - steer["alpha"] * (t * v).sum(dim=-1, keepdim=True) * v',
+        '            else:',
+        '                t = t + steer["alpha"] * v',
         '        muted = [i for i in cfg.get("soft_masks", {}).get(layer, []) if i < t.shape[-1]]',
         "        if muted:",
         "            mask = torch.ones(t.shape[-1])",

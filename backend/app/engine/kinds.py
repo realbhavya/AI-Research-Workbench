@@ -92,9 +92,13 @@ def run_without_units(mod: nn.Module, inp: Any, mask: torch.Tensor) -> torch.Ten
         hh.data.copy_(saved)
 
 
+def is_quantized_linear(mod: nn.Module) -> bool:
+    return mod.__class__.__name__ in ("Linear4bit", "Linear8bitLt") or hasattr(getattr(mod, "weight", None), "quant_state")
+
+
 def is_plain(mod: nn.Module) -> bool:
     """Linear-style layer: the only kind that can be resized, rewired or edited weight by weight."""
-    return layer_kind(mod) == "linear"
+    return layer_kind(mod) == "linear" and not is_quantized_linear(mod)
 
 
 def weight_change(a: nn.Module, b: nn.Module) -> tuple:

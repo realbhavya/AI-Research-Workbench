@@ -100,10 +100,17 @@ export const InspectorPane: React.FC<Props> = ({
                   <span>Layer Precision &amp; Code</span>
                   <span className="badge blue mono">{activeLayerObj.precision || "FP32"}</span>
                 </div>
-                <div className="row" style={{ justifyContent: "space-between" }}>
-                  <span className="mono dim">{activeLayerObj.id}</span>
+                <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+                  <span
+                    className="mono dim"
+                    title={activeLayerObj.id}
+                    style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {activeLayerObj.id}
+                  </span>
                   <button
                     className="btn btn-sm"
+                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
                     onClick={() => onJumpToCode(activeLayerObj.id)}
                   >
                     Jump to Code
@@ -201,9 +208,15 @@ export const InspectorPane: React.FC<Props> = ({
 
             {/* Manual Dormancy */}
             <div className="card">
-              <div className="card-title">
-                <span>Manual Dormancy</span>
-                <span className="badge">{selectedLayer || "—"}</span>
+              <div className="card-title" style={{ gap: 6, minWidth: 0 }}>
+                <span style={{ flexShrink: 0 }}>Manual Dormancy</span>
+                <span
+                  className="badge"
+                  title={selectedLayer || undefined}
+                  style={{ display: "inline-block", minWidth: 0, maxWidth: "55%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                >
+                  {selectedLayer || "—"}
+                </span>
               </div>
               <select
                 className="select"

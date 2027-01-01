@@ -8,6 +8,10 @@ import type {
   TraceReportResponse,
   TraceRunRecord,
   TraceRunResponse,
+  PromptInvertResponse,
+  AbliterateScanResponse,
+  AbliterateApplyResponse,
+  AbliterateEvalResponse,
   BranchesResponse,
   CatalogResponse,
   DormancyMode,
@@ -69,6 +73,7 @@ export interface HfInfo {
   size_bytes: number;
   gated: boolean;
   custom_code: boolean;
+  gguf_files?: Array<{ filename: string; size_bytes: number }>;
 }
 
 /** Fired with the number of requests in flight, for the loading bar. */
@@ -541,6 +546,87 @@ export const api = {
     req<CircuitDiscoverResponse>(
       `/models/${encodeURIComponent(modelId)}/trace/circuit`,
       { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  invertPrompt: (
+    modelId: string,
+    payload: {
+      target: string;
+      prefix?: string;
+      init_prompt?: string;
+      num_tokens?: number;
+      steps?: number;
+      fluency_weight?: number;
+      top_k?: number;
+      batch_size?: number;
+      ban_target_tokens?: boolean;
+      seed?: number;
+      min_prob?: number;
+      ascii_only?: boolean;
+    }
+  ) =>
+    req<PromptInvertResponse>(
+      `/models/${encodeURIComponent(modelId)}/trace/invert`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  abliterateScan: (
+    modelId: string,
+    payload: {
+      target_prompts?: string[];
+      baseline_prompts?: string[];
+      preset?: "over_refusal" | "hedging" | null;
+      token_pos?: "last" | "mean";
+      use_chat_template?: boolean;
+      top_k_tokens?: number;
+    }
+  ) =>
+    req<AbliterateScanResponse>(
+      `/models/${encodeURIComponent(modelId)}/abliterate/scan`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  abliterateApply: (
+    modelId: string,
+    payload: {
+      mode: "hook" | "weights";
+      strength: number;
+      start_block: number;
+      end_block?: number | null;
+      direction_source: "best" | "layer" | "per_layer";
+      direction_layer?: number | null;
+      include_embeddings?: boolean;
+      run_eval?: boolean;
+    }
+  ) =>
+    req<AbliterateApplyResponse>(
+      `/models/${encodeURIComponent(modelId)}/abliterate/apply`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  abliterateEvaluate: (
+    modelId: string,
+    payload: {
+      test_prompts?: string[];
+      max_new_tokens?: number;
+      use_chat_template?: boolean;
+    }
+  ) =>
+    req<AbliterateEvalResponse>(
+      `/models/${encodeURIComponent(modelId)}/abliterate/evaluate`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  abliterateClear: (modelId: string) =>
+    req<{ cleared: number; active_steering: SteeringVectorInfo[] }>(
+      `/models/${encodeURIComponent(modelId)}/abliterate/clear`,
+      { method: "POST" }
+    ),
+
+  deleteGraph: (graphId: string) =>
+    req<{ status: string; graph_id: string }>(
+      `/graphs/${encodeURIComponent(graphId)}`,
+      { method: "DELETE" }
     ),
 
   compareModels: (payload: {

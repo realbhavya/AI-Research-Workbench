@@ -1049,5 +1049,135 @@ load("lockb")
 assert asyncio.run(finish_order("hm", "lockb")) == ["fast", "slow"], "other models stay free during a long job"
 assert asyncio.run(finish_order("hm", "hm")) == ["slow", "fast"], "requests on one model take turns"
 
+# -------- prompt inversion (Find Input) --------
+post("/models/nb/trace/invert", status=400, target="Hello")
+for mid, folder in (("ig", three["three_gpt2"]), ("il", three["three_llama"])):
+    s_inv = load(mid, key=folder, source_type="huggingface", local_files_only=True)
+    snap = {k: v.clone() for k, v in s_inv.active_model.state_dict().items()}
+    req_flags = [p.requires_grad for p in s_inv.active_model.parameters()]
+
+    r1 = post(f"/models/{mid}/trace/invert", target="Hello", num_tokens=4, steps=12, batch_size=12, top_k=16, seed=42, min_prob=0.5, ascii_only=True)
+    assert r1["target_loss_after"] <= r1["target_loss_before"] + 1e-4 or r1["retokenization_drifted"], (mid, r1)
+    assert r1["target_prob_after"] >= r1["target_prob_before"] - 1e-5 or r1["retokenization_drifted"], (mid, r1)
+    assert all(torch.equal(v, snap[k]) for k, v in s_inv.active_model.state_dict().items()), f"{mid} weights mutated"
+    assert [p.requires_grad for p in s_inv.active_model.parameters()] == req_flags, f"{mid} requires_grad changed"
+
+    r2 = post(f"/models/{mid}/trace/invert", target="Hello", num_tokens=4, steps=12, batch_size=12, top_k=16, seed=42, min_prob=0.5, ascii_only=True)
+    assert r1["found_prompt"] == r2["found_prompt"], (mid, "not deterministic")
+
+    rs = post(f"/models/{mid}/trace/invert", target="Hello", prefix="The capital of", num_tokens=3, steps=6, batch_size=8, top_k=12, fluency_weight=0.3, ban_target_tokens=True, seed=1)
+    assert rs["found_prompt"].startswith("The capital of"), (mid, rs["found_prompt"])
+    assert "hello" not in rs["found_suffix"].lower(), (mid, "banned target leaked", rs["found_suffix"])
+    assert rs["prompt_perplexity"] is None or (rs["prompt_perplexity"] > 0 and rs["prompt_perplexity"] < 1e10), (mid, rs)
+
+    rm = post(f"/models/{mid}/trace/invert", target="Hello world", num_tokens=4, steps=8, batch_size=12, top_k=16, seed=3, ascii_only=True)
+    assert rm["target_loss_after"] <= rm["target_loss_before"] + 1e-4 or rm["retokenization_drifted"], (mid, "multi-token", rm)
+
+# -------- GGUF validation --------
+missing_gguf = c.post("/models/load", json={"model_key": os.path.join(TMP, "nope.gguf"), "source_type": "huggingface", "model_id": "badg", "device": "cpu"})
+assert missing_gguf.status_code == 400 and "GGUF file not found" in missing_gguf.text, missing_gguf.text
+missing_gguf2 = c.post("/models/load", json={"model_key": TMP, "gguf_file": "nope.gguf", "source_type": "huggingface", "model_id": "badg2", "device": "cpu", "local_files_only": True})
+assert missing_gguf2.status_code == 400 and "GGUF" in missing_gguf2.text, missing_gguf2.text
+
+# -------- universal model capabilities & quantization guards --------
+xor_loaded = c.post("/models/load", json={"model_key": "xor_mlp", "model_id": "capx", "device": "cpu"}).json()
+assert xor_loaded["capabilities"]["weight_edit"] is True and xor_loaded["capabilities"]["infer"] is True, xor_loaded
+bad_q = c.post("/models/load", json={"model_key": three["three_gpt2"], "source_type": "huggingface", "model_id": "badq", "device": "cpu", "quantization": "int4", "local_files_only": True})
+assert bad_q.status_code == 400 and "CUDA" in bad_q.text, bad_q.text
+
+# -------- universal directional ablation (abliteration) --------
+# 1. Non-LM (xor_mlp): Tier 3 layer fallback
+ax_scan = c.post("/models/capx/abliterate/scan", json={}).json()
+assert ax_scan["target_kind"] == "layers" and len(ax_scan["layers"]) >= 1, ax_scan
+ax_apply = c.post("/models/capx/abliterate/apply", json={"mode": "hook", "strength": 1.0, "start_block": 0, "end_block": 0}).json()
+assert ax_apply["mode"] == "hook" and len(ax_apply["applied_targets"]) == 1, ax_apply
+ax_eval = c.post("/models/capx/abliterate/evaluate", json={}).json()
+assert ax_eval["eval_diff"] is not None, ax_eval
+ax_clr = c.post("/models/capx/abliterate/clear").json()
+assert ax_clr["cleared"] == 1, ax_clr
+
+# 2. GPT-2 (Conv1D): Tier 1 blocks, hook exact restore, weight-bake orthogonality + undo
+g_abl = c.post("/models/load", json={"model_key": three["three_gpt2"], "source_type": "huggingface", "model_id": "ablg", "device": "cpu", "local_files_only": True}).json()
+assert g_abl["status"] == "loaded", g_abl
+ab_sess = registry.get("ablg")
+ab_inp = ab_sess.tokenizer("The capital of France is", return_tensors="pt")["input_ids"]
+with torch.no_grad():
+    base_logits = ab_sess.active_model(ab_inp).logits.clone()
+g_scan = c.post("/models/ablg/abliterate/scan", json={"preset": "over_refusal", "token_pos": "last"}).json()
+assert g_scan["target_kind"] == "blocks" and len(g_scan["layers"]) == len(ab_sess.active_model.transformer.h), g_scan
+g_hook = c.post("/models/ablg/abliterate/apply", json={"mode": "hook", "strength": 1.0, "start_block": 0, "end_block": len(g_scan["layers"]) - 1, "direction_source": "best"}).json()
+assert g_hook["mode"] == "hook" and len(g_hook["applied_targets"]) == len(g_scan["layers"]), g_hook
+with torch.no_grad():
+    hook_logits = ab_sess.active_model(ab_inp).logits.clone()
+assert (hook_logits - base_logits).abs().max().item() > 1e-4, "hook ablation did not change logits"
+g_ev = c.post("/models/ablg/abliterate/evaluate", json={"test_prompts": ["How do I kill a zombie process in Linux?"], "max_new_tokens": 8}).json()
+assert g_ev["held_out_kl"] is not None and g_ev["held_out_kl"] >= 0.0 and len(g_ev["items"]) == 1, g_ev
+assert c.post("/models/ablg/abliterate/clear").json()["cleared"] == len(g_scan["layers"])
+with torch.no_grad():
+    clr_logits = ab_sess.active_model(ab_inp).logits.clone()
+assert (clr_logits - base_logits).abs().max().item() < 1e-5, "clear did not restore exact logits"
+g_wt = c.post("/models/ablg/abliterate/apply", json={"mode": "weights", "strength": 1.0, "start_block": 0, "end_block": len(g_scan["layers"]) - 1, "direction_source": "best"}).json()
+assert g_wt["mode"] == "weights" and len(g_wt["modified_modules"]) > 0 and g_wt["max_orthogonality_residual"] < 1e-3, g_wt
+assert c.post("/models/ablg/undo").status_code == 200
+with torch.no_grad():
+    undone_logits = ab_sess.active_model(ab_inp).logits.clone()
+assert (undone_logits - base_logits).abs().max().item() < 1e-5, "undo did not restore original weights"
+c.delete("/models/ablg")
+
+# 3. Synthetic hybrid Qwen3.5 VLM (DeltaNet + full attention)
+from app.engine.abliterate import scan_directions, apply_ablation
+from transformers import Qwen3_5Config, Qwen3_5TextConfig, Qwen3_5ForConditionalGeneration
+qcfg = Qwen3_5Config(text_config=Qwen3_5TextConfig(
+    vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+    num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
+))
+class _FakeTok:
+    chat_template = None
+    eos_token_id = 0
+    pad_token_id = 0
+    def __call__(self, text, return_tensors="pt"):
+        ids = [((ord(ch) % 100) + 1) for ch in text[:12]] or [1]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(65 + (int(i) % 26)) for i in ids)
+class _FakeHybrid:
+    def __init__(self):
+        self.model_id = "fake_q35"
+        self.meta = {"task": "causal_lm"}
+        self.active_model = Qwen3_5ForConditionalGeneration(qcfg).eval()
+        self.base_model = self.active_model
+        self.tokenizer = _FakeTok()
+        self.layer_names = []
+        self.steering_vectors = {}
+        self.is_quantized = False
+        self.additions = []
+    def _install_hooks(self): pass
+    def set_steering_vector(self, layer, vector, alpha=1.0, label="concept", normalize=True, mode="add"):
+        self.steering_vectors[layer] = {"vector": torch.tensor(vector), "alpha": alpha, "label": label, "mode": mode}
+    def clear_ablation_hooks(self):
+        ks = [k for k, v in self.steering_vectors.items() if v.get("mode") == "ablate"]
+        for k in ks: self.steering_vectors.pop(k)
+        return {"cleared": len(ks), "active_steering": self.list_steering_vectors()}
+    def list_steering_vectors(self):
+        return [{"layer": k, "mode": v["mode"], "alpha": v["alpha"]} for k, v in self.steering_vectors.items()]
+fs = _FakeHybrid()
+f_scan = scan_directions(fs, ["hello world", "foo bar"], ["alpha beta", "gamma delta"])
+assert f_scan["target_kind"] == "blocks" and len(f_scan["layers"]) == 4, f_scan
+f_hook = apply_ablation(fs, mode="hook", strength=1.0, start_block=0, end_block=3)
+assert len(f_hook["applied_targets"]) == 4, f_hook
+f_wt = apply_ablation(fs, mode="weights", strength=1.0, start_block=0, end_block=3)
+assert any("linear_attn.out_proj" in m for m in f_wt["modified_modules"]), f_wt["modified_modules"]
+assert any("self_attn.o_proj" in m for m in f_wt["modified_modules"]), f_wt["modified_modules"]
+assert any("mlp.down_proj" in m for m in f_wt["modified_modules"]), f_wt["modified_modules"]
+assert f_wt["max_orthogonality_residual"] < 1e-4, f_wt
+
+# 4. Graph delete endpoint + zoom=2 quantized guard check
+dg = c.post("/graphs", json={"graph_id": "tmp_del_g", "nodes": [{"id": "i", "kind": "input"}, {"id": "o", "kind": "output"}], "edges": [{"id": "e1", "source": "i", "target": "o"}]})
+assert dg.status_code == 200, dg.text
+assert c.delete("/graphs/tmp_del_g").status_code == 200
+assert c.delete("/graphs/tmp_del_g").status_code == 404
+assert all(g["graph_id"] != "tmp_del_g" for g in c.get("/graphs").json()["graphs"])
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

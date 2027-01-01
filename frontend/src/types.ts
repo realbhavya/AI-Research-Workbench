@@ -32,14 +32,21 @@ export interface LoadedModelSummary {
   task: string;
   arch_family: string;
   device: string;
+  quantization?: string;
   branch: string;
   total_params: number;
+  capabilities?: Record<string, boolean>;
 }
 
 export interface LoadModelPayload {
   model_key: string;
   source_type: SourceType;
   checkpoint_path?: string;
+  gguf_file?: string;
+  quantization?: "auto" | "none" | "bf16" | "int8" | "int4";
+  device_map?: "single" | "auto";
+  subfolder?: string;
+  trust_remote_code?: boolean;
   local_files_only?: boolean;
   model_id?: string;
   device?: string;
@@ -52,9 +59,11 @@ export interface LoadModelResponse {
   task: string;
   arch_family: string;
   device: string;
+  quantization?: string;
   branch: string;
   layers: string[];
   paired_next: Record<string, string>;
+  capabilities?: Record<string, boolean>;
 }
 
 export interface ExtraConnection {
@@ -417,6 +426,7 @@ export interface SteeringVectorInfo {
   layer: string;
   label: string;
   alpha: number;
+  mode?: "add" | "ablate";
   dim: number;
   norm: number;
 }
@@ -828,5 +838,97 @@ export interface ExportSummary {
   total_params: number | null;
   has_zip: boolean;
   zip_bytes: number;
+}
+
+export interface PromptInvertResponse {
+  model_id: string;
+  branch: string;
+  target: string;
+  prefix: string;
+  found_suffix: string;
+  found_prompt: string;
+  target_tokens: string[];
+  prompt_tokens: string[];
+  exact_match: boolean;
+  actual_generation: string;
+  target_prob_before: number;
+  target_prob_after: number;
+  target_loss_before: number;
+  target_loss_after: number;
+  prompt_perplexity: number | null;
+  retokenization_drifted: boolean;
+  steps_run: number;
+  fluency_weight: number;
+  warnings: string[];
+  history: Array<{
+    step: number;
+    target_loss: number;
+    fluency_loss: number;
+    target_prob: number;
+    prompt: string;
+  }>;
+}
+
+export interface AbliterateTokenScore {
+  token: string;
+  score: number;
+}
+
+export interface AbliterateLayerStat {
+  index: number;
+  name: string;
+  dim: number;
+  norm: number;
+  separation: number;
+  top_positive_tokens: AbliterateTokenScore[];
+  top_negative_tokens: AbliterateTokenScore[];
+}
+
+export interface AbliterateScanResponse {
+  model_id: string;
+  task: string;
+  target_kind: string;
+  token_pos: string;
+  used_chat_template: boolean;
+  n_target: number;
+  n_baseline: number;
+  recommended_index: number;
+  recommended_name: string;
+  layers: AbliterateLayerStat[];
+  warnings: string[];
+}
+
+export interface AbliterateApplyResponse {
+  mode: "hook" | "weights";
+  strength: number;
+  target_kind: string;
+  applied_targets: string[];
+  modified_modules: string[];
+  max_orthogonality_residual: number;
+  quantized_bake: boolean;
+  active_steering: SteeringVectorInfo[];
+  warnings: string[];
+  impact_diff?: EvalDiffResponse;
+}
+
+export interface AbliterateEvalItem {
+  prompt: string;
+  before: string;
+  after: string;
+  refusal_before_heuristic: boolean;
+  refusal_after_heuristic: boolean;
+}
+
+export interface AbliterateEvalResponse {
+  model_id: string;
+  task: string;
+  items: AbliterateEvalItem[];
+  refusal_count_before: number;
+  refusal_count_after: number;
+  held_out_kl: number | null;
+  ppl_before: number | null;
+  ppl_after: number | null;
+  eval_diff: EvalDiffResponse | null;
+  warnings: string[];
 }
 

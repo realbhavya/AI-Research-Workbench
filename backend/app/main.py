@@ -30,6 +30,12 @@ from app.engine.architect import (
     undoable,
 )
 from app.engine import llm
+from app.engine.abliterate import (
+    apply_ablation,
+    evaluate_ablation,
+    scan_directions,
+)
+from app.engine.invert import find_input_prompt
 from app.engine.diff import run_eval_diff
 from app.engine.graph import GraphEdge, GraphNode, ModelGraph, MultiModelExecutor
 from app.engine.runtime import SessionRegistry
@@ -49,6 +55,10 @@ from app.schemas import (
     ChecksRequest,
     BlockRequest, LayoutRequest, ResizeRequest,
     TeachRequest,
+    PromptInvertRequest,
+    AbliterateScanRequest,
+    AbliterateApplyRequest,
+    AbliterateEvalRequest,
     FactRequest,
     PartRequest,
     WidenRequest,
@@ -227,6 +237,7 @@ def catalog():
         ],
         "also_supports": [
             "source_type='huggingface' (any open-weight repo/local dir)",
+            "GGUF files (local .gguf or HF repo + gguf_file)",
             "source_type='safetensors_overlay'",
         ],
     }
@@ -246,6 +257,11 @@ def load_model(req: LoadModelRequest):
             model_id=req.model_id,
             device=req.device,
             checkpoint_path=req.checkpoint_path,
+            gguf_file=req.gguf_file,
+            quantization=req.quantization,
+            device_map=req.device_map,
+            subfolder=req.subfolder,
+            trust_remote_code=req.trust_remote_code,
             local_files_only=req.local_files_only,
         )
         return {
@@ -255,9 +271,11 @@ def load_model(req: LoadModelRequest):
             "task": session.meta.get("task"),
             "arch_family": session.meta.get("arch_family"),
             "device": session.device,
+            "quantization": session.quantization,
             "branch": session.current_branch,
             "layers": session.layer_names,
             "paired_next": session.paired_next,
+            "capabilities": session.capabilities(),
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -301,7 +319,7 @@ def list_experiments(model_id: Optional[str] = None, limit: int = Query(200, ge=
 
 
 @app.get("/experiments/report")
-def experiment_report(model_id: Optional[str] = None, limit: int = Query(500, ge=1, le=2000)):
+def experiment_report(model_id: Optional[str] = None, limit: int = Query(100, ge=1, le=2000)):
     """The experiment log as Markdown, with the software versions, to share or repeat."""
     import transformers
 
@@ -311,9 +329,12 @@ def experiment_report(model_id: Optional[str] = None, limit: int = Query(500, ge
              f"Python {platform.python_version()}, torch {torch.__version__}, transformers {transformers.__version__}, "
              f"GPU: {gpu}. Each entry is the exact request; send it again to repeat it.", ""]
     for r in rows:
+        req_txt = r["request"] or "{}"
+        if len(req_txt) > 1200:
+            req_txt = req_txt[:1200] + "\n... (truncated)"
         lines += [f"## {r['id']}. {r['method']} {r['path']}", "",
                   f"{r['created_at']} · by {r['client']} · HTTP {r['status']} · {r['seconds']} s", "",
-                  "Request:", "```json", r["request"] or "{}", "```", "Result (start):", "```json", r["response"] or "", "```", ""]
+                  "Request:", "```json", req_txt, "```", "Result (start):", "```json", r["response"] or "", "```", ""]
     return {"markdown": "\n".join(lines), "count": len(rows)}
 
 
@@ -692,6 +713,16 @@ def create_or_update_graph(req: CreateGraphRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.delete("/graphs/{graph_id}")
+def delete_model_graph(graph_id: str):
+    try:
+        res = executor.delete_graph(graph_id)
+        _notify_sync({"event": "graph_deleted", "graph_id": graph_id})
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @app.get("/graphs/{graph_id}/compatibility")
 def graph_compatibility(graph_id: str):
     try:
@@ -892,6 +923,7 @@ def set_steering_vector(model_id: str, req: SteeringVectorRequest):
                 alpha=req.alpha,
                 label=req.label,
                 normalize=req.normalize,
+                mode=req.mode,
             )
         if req.run_eval:
             res["impact_diff"] = run_eval_diff(session)
@@ -919,6 +951,8 @@ def remove_steering_vector(model_id: str, req: RemoveSteeringRequest):
 def clear_steering_vectors(model_id: str):
     try:
         session = registry.get(model_id)
+        if not session.steering_vectors:
+            return {"cleared": 0, "active_steering": []}
         with undoable(session):
             res = session.clear_steering_vectors()
         _notify_sync({"event": "steering_cleared", "model_id": model_id})
@@ -1024,6 +1058,131 @@ def trace_circuit(model_id: str, req: CircuitDiscoverRequest):
         )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/models/{model_id}/trace/invert")
+def find_input(model_id: str, req: PromptInvertRequest):
+    """Searches for an input prompt that makes the loaded language model generate the target output."""
+    try:
+        session = registry.get(model_id)
+        res = find_input_prompt(
+            session,
+            target=req.target,
+            prefix=req.prefix,
+            init_prompt=req.init_prompt,
+            num_tokens=req.num_tokens,
+            steps=req.steps,
+            fluency_weight=req.fluency_weight,
+            top_k=req.top_k,
+            batch_size=req.batch_size,
+            ban_target_tokens=req.ban_target_tokens,
+            seed=req.seed,
+            min_prob=req.min_prob,
+            ascii_only=req.ascii_only,
+        )
+        _notify_sync({"event": "invert_completed", "model_id": model_id, "exact_match": res["exact_match"]})
+        return res
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        )
+
+
+# -------------------- Universal Directional Ablation (Abliteration) --------------------
+
+@app.post("/models/{model_id}/abliterate/scan", operation_id="abliterate_scan")
+def abliterate_scan(model_id: str, req: AbliterateScanRequest):
+    """Scans per-block or per-layer behavior directions across any model type (read-only)."""
+    try:
+        session = registry.get(model_id)
+        return scan_directions(
+            session,
+            target_prompts=req.target_prompts or None,
+            baseline_prompts=req.baseline_prompts or None,
+            preset=req.preset,
+            token_pos=req.token_pos,
+            use_chat_template=req.use_chat_template,
+            top_k_tokens=req.top_k_tokens,
+            target_sample_indices=req.target_sample_indices,
+            baseline_sample_indices=req.baseline_sample_indices,
+        )
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        )
+
+
+@app.post("/models/{model_id}/abliterate/apply", operation_id="abliterate_apply")
+def abliterate_apply(model_id: str, req: AbliterateApplyRequest):
+    """Applies directional ablation via reversible hooks (all models/precisions) or weight orthogonalization."""
+    try:
+        session = registry.get(model_id)
+        can_undo = (req.mode == "hook") or (not session.is_quantized)
+        if can_undo:
+            with undoable(session):
+                res = apply_ablation(
+                    session,
+                    mode=req.mode,
+                    strength=req.strength,
+                    start_block=req.start_block,
+                    end_block=req.end_block,
+                    direction_source=req.direction_source,
+                    direction_layer=req.direction_layer,
+                    include_embeddings=req.include_embeddings,
+                )
+        else:
+            res = apply_ablation(
+                session,
+                mode=req.mode,
+                strength=req.strength,
+                start_block=req.start_block,
+                end_block=req.end_block,
+                direction_source=req.direction_source,
+                direction_layer=req.direction_layer,
+                include_embeddings=req.include_embeddings,
+            )
+        if req.run_eval:
+            res["impact_diff"] = run_eval_diff(session)
+        _notify_sync({"event": "abliterate_applied", "model_id": model_id, "mode": req.mode})
+        return res
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        )
+
+
+@app.post("/models/{model_id}/abliterate/evaluate", operation_id="abliterate_evaluate")
+def abliterate_evaluate(model_id: str, req: AbliterateEvalRequest):
+    """Compares before-vs-after outputs and measures held-out KL capability drift (read-only)."""
+    try:
+        session = registry.get(model_id)
+        return evaluate_ablation(
+            session,
+            test_prompts=req.test_prompts or None,
+            max_new_tokens=req.max_new_tokens,
+            use_chat_template=req.use_chat_template,
+        )
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        )
+
+
+@app.post("/models/{model_id}/abliterate/clear", operation_id="abliterate_clear")
+def abliterate_clear(model_id: str):
+    """Removes active hook-based ablation entries while keeping normal steering vectors."""
+    try:
+        session = registry.get(model_id)
+        if not any(v.get("mode") == "ablate" for v in session.steering_vectors.values()):
+            return {"cleared": 0, "active_steering": session.list_steering_vectors()}
+        with undoable(session):
+            res = session.clear_ablation_hooks()
+        _notify_sync({"event": "abliterate_cleared", "model_id": model_id})
+        return res
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(
+            status_code=404 if isinstance(exc, KeyError) else 400, detail=str(exc)
+        )
 
 
 @app.post("/trace/compare")

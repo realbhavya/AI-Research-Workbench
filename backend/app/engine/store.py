@@ -458,6 +458,12 @@ class WorkspaceStore:
             rows = conn.execute("SELECT definition_json FROM graphs").fetchall()
         return [json.loads(r["definition_json"]) for r in rows]
 
+    def delete_graph(self, graph_id: str) -> None:
+        validate_name(graph_id, "graph_id")
+        with self._connection() as conn:
+            conn.execute("DELETE FROM graph_snapshots WHERE graph_id = ?", (graph_id,))
+            conn.execute("DELETE FROM graphs WHERE graph_id = ?", (graph_id,))
+
     def save_graph_snapshot(
         self,
         graph_id: str,

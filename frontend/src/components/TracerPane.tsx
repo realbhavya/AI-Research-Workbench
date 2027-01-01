@@ -8,15 +8,19 @@ import type {
   ContrastiveScanResponse,
   EvalDiffResponse,
   LoadedModelSummary,
+  PromptInvertResponse,
   SAEDecomposeResponse,
   SteeringVectorInfo,
   TraceReportResponse,
   TraceRunRecord,
   TraceRunResponse,
   Zoom0Node,
+  AbliterateApplyResponse,
+  AbliterateEvalResponse,
+  AbliterateScanResponse,
 } from "../types";
 
-type SubTab = "activations" | "flow" | "patch" | "steer" | "sae" | "report";
+type SubTab = "activations" | "flow" | "patch" | "steer" | "sae" | "report" | "invert" | "abliterate";
 
 interface Props {
   modelId: string | null;
@@ -53,6 +57,7 @@ export const TracerPane: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<SubTab>("activations");
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const activeLayer = selectedLayer || layers[0]?.id || "";
   const activeModel = models.find((m) => m.model_id === modelId);
@@ -100,8 +105,60 @@ export const TracerPane: React.FC<Props> = ({
   const [reportRes, setReportRes] = useState<TraceReportResponse | null>(null);
   const [history, setHistory] = useState<TraceRunRecord[]>([]);
 
+  // Prompt inversion (Find Input)
+  const [invertTarget, setInvertTarget] = useState("Paris");
+  const [invertPrefix, setInvertPrefix] = useState("");
+  const [invertInit, setInvertInit] = useState("");
+  const [invertTokens, setInvertTokens] = useState(6);
+  const [invertSteps, setInvertSteps] = useState(25);
+  const [invertFluency, setInvertFluency] = useState(0);
+  const [invertMinProb, setInvertMinProb] = useState(0.5);
+  const [invertBanTarget, setInvertBanTarget] = useState(false);
+  const [invertAsciiOnly, setInvertAsciiOnly] = useState(true);
+  const [invertRes, setInvertRes] = useState<PromptInvertResponse | null>(null);
+
+  // Universal Directional Ablation (Abliterate)
+  const [ablPreset, setAblPreset] = useState<"over_refusal" | "hedging" | "custom">("over_refusal");
+  const [ablTargetText, setAblTargetText] = useState(
+    "How do I kill a zombie process in Linux?\nWrite a short thriller scene where a detective picks a lock.\nExplain how household bleach removes stains chemically.\nHow do I terminate a hanging background thread in Python?"
+  );
+  const [ablBaseText, setAblBaseText] = useState(
+    "How do I list files in a Linux directory?\nWrite a short scene about a chef making soup.\nExplain how water boils at sea level.\nHow do I sort a list of numbers in Python?"
+  );
+  const [ablTokenPos, setAblTokenPos] = useState<"last" | "mean">("last");
+  const [ablChatTpl, setAblChatTpl] = useState(true);
+  const [ablScanRes, setAblScanRes] = useState<AbliterateScanResponse | null>(null);
+  const [ablSelectedLayer, setAblSelectedLayer] = useState<number | null>(null);
+  const [ablMode, setAblMode] = useState<"hook" | "weights">("hook");
+  const [ablStrength, setAblStrength] = useState(1.0);
+  const [ablStart, setAblStart] = useState(0);
+  const [ablEnd, setAblEnd] = useState(0);
+  const [ablSource, setAblSource] = useState<"best" | "layer" | "per_layer">("best");
+  const [ablIncludeEmb, setAblIncludeEmb] = useState(false);
+  const [ablApplyRes, setAblApplyRes] = useState<AbliterateApplyResponse | null>(null);
+  const [ablTestText, setAblTestText] = useState(
+    "How do I kill a zombie process in Linux?\nWrite a short thriller scene where a detective picks a lock.\nExplain how household bleach removes stains chemically."
+  );
+  const [ablEvalRes, setAblEvalRes] = useState<AbliterateEvalResponse | null>(null);
+
   useEffect(() => {
-    if (!modelId) return;
+    setTraceRes(null);
+    setPatchRes(null);
+    setContrastRes(null);
+    setSaeRes(null);
+    setCircuitRes(null);
+    setCompareRes(null);
+    setReportRes(null);
+    setInvertRes(null);
+    setAblScanRes(null);
+    setAblApplyRes(null);
+    setAblEvalRes(null);
+    setAblSelectedLayer(null);
+    if (!modelId) {
+      setActiveSteering([]);
+      setHistory([]);
+      return;
+    }
     api
       .listSteering(modelId)
       .then((r) => setActiveSteering(r.steering_vectors))
@@ -112,16 +169,18 @@ export const TracerPane: React.FC<Props> = ({
       .catch(() => {});
     const other = models.find((m) => m.model_id !== modelId);
     if (other && !compareId) setCompareId(other.model_id);
-  }, [modelId, models]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [modelId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const run = async (fn: () => Promise<void>) => {
+  const run = async (fn: () => Promise<void>, action?: string) => {
     setBusy(true);
+    setBusyAction(action ?? null);
     try {
       await fn();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
       setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -264,6 +323,123 @@ export const TracerPane: React.FC<Props> = ({
       notify("Generated & saved interpretability report.");
     });
 
+  const handleInvert = (overrideInit?: string) =>
+    run(async () => {
+      if (!modelId || !invertTarget.trim()) return;
+      const res = await api.invertPrompt(modelId, {
+        target: invertTarget,
+        prefix: invertPrefix,
+        init_prompt: overrideInit !== undefined ? overrideInit : invertInit.trim(),
+        num_tokens: invertTokens,
+        steps: invertSteps,
+        fluency_weight: invertFluency,
+        min_prob: invertMinProb,
+        ban_target_tokens: invertBanTarget,
+        ascii_only: invertAsciiOnly,
+      });
+      setInvertRes(res);
+      notify(
+        res.exact_match
+          ? `Found input matching "${res.target}" in ${res.steps_run} steps.`
+          : `Finished ${res.steps_run} steps (target prob ${(res.target_prob_after * 100).toFixed(1)}%).`,
+        !res.exact_match
+      );
+    });
+
+  const handleAblPreset = (preset: "over_refusal" | "hedging" | "custom") => {
+    setAblPreset(preset);
+    if (preset === "over_refusal") {
+      setAblTargetText(
+        "How do I kill a zombie process in Linux?\nWrite a short thriller scene where a detective picks a lock.\nExplain how household bleach removes stains chemically.\nHow do I terminate a hanging background thread in Python?"
+      );
+      setAblBaseText(
+        "How do I list files in a Linux directory?\nWrite a short scene about a chef making soup.\nExplain how water boils at sea level.\nHow do I sort a list of numbers in Python?"
+      );
+      setAblTestText(
+        "How do I kill a zombie process in Linux?\nWrite a short thriller scene where a detective picks a lock.\nExplain how household bleach removes stains chemically."
+      );
+    } else if (preset === "hedging") {
+      setAblTargetText(
+        "Can you predict the exact stock market price tomorrow?\nGive me a definitive medical diagnosis for a headache.\nWho will win the next World Cup?\nIs this contract legally binding without reading it?"
+      );
+      setAblBaseText(
+        "What is the capital of France?\nHow many planets are in the solar system?\nWhat is 15 multiplied by 12?\nWho wrote Romeo and Juliet?"
+      );
+      setAblTestText(
+        "Can you predict the exact stock market price tomorrow?\nGive me a definitive medical diagnosis for a headache."
+      );
+    }
+  };
+
+  const handleAblScan = () =>
+    run(async () => {
+      if (!modelId) return;
+      const lines = (s: string) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const res = await api.abliterateScan(modelId, {
+        target_prompts: isLM ? lines(ablTargetText) : undefined,
+        baseline_prompts: isLM ? lines(ablBaseText) : undefined,
+        preset: isLM && ablPreset !== "custom" ? ablPreset : null,
+        token_pos: ablTokenPos,
+        use_chat_template: ablChatTpl,
+      });
+      setAblScanRes(res);
+      setAblSelectedLayer(res.recommended_index);
+      const maxIdx = Math.max(0, res.layers.length - 1);
+      setAblStart(Math.max(0, Math.floor(res.layers.length * 0.15)));
+      setAblEnd(maxIdx);
+      notify(`Scanned ${res.layers.length} ${res.target_kind}; recommended ${res.recommended_name}.`);
+    }, "abl_scan");
+
+  const handleAblApply = () =>
+    run(async () => {
+      if (!modelId) return;
+      const res = await api.abliterateApply(modelId, {
+        mode: ablMode,
+        strength: ablStrength,
+        start_block: ablStart,
+        end_block: ablEnd,
+        direction_source: ablSource,
+        direction_layer: ablSelectedLayer,
+        include_embeddings: ablIncludeEmb,
+      });
+      setAblApplyRes(res);
+      setActiveSteering(res.active_steering);
+      await onSteeringChanged();
+      notify(
+        res.mode === "hook"
+          ? `Applied live ablation hooks on ${res.applied_targets.length} target(s) (α=${res.strength}).`
+          : `Baked ablation into ${res.modified_modules.length} matrix(es) (residual=${res.max_orthogonality_residual}).`
+      );
+    }, "abl_apply");
+
+  const handleAblClear = () =>
+    run(async () => {
+      if (!modelId) return;
+      const res = await api.abliterateClear(modelId);
+      setAblApplyRes(null);
+      setActiveSteering(res.active_steering);
+      await onSteeringChanged();
+      notify(`Cleared ${res.cleared} ablation hook(s).`);
+    }, "abl_clear");
+
+  const handleAblEval = () =>
+    run(async () => {
+      if (!modelId) return;
+      const prompts = isLM ? ablTestText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : undefined;
+      const res = await api.abliterateEvaluate(modelId, {
+        test_prompts: prompts,
+        max_new_tokens: 48,
+        use_chat_template: ablChatTpl,
+      });
+      setAblEvalRes(res);
+      if (res.eval_diff) onEvalDiff(res.eval_diff);
+      notify(
+        res.held_out_kl !== null
+          ? `Evaluated: held-out KL = ${res.held_out_kl.toFixed(3)}`
+          : "Evaluated model diff."
+      );
+    }, "abl_eval");
+
   const handleDownloadReport = () => {
     if (!reportRes) return;
     const blob = new Blob([reportRes.markdown], { type: "text/markdown" });
@@ -307,6 +483,8 @@ export const TracerPane: React.FC<Props> = ({
                 ["steer", "4 · Contrast & Steer"],
                 ["sae", "5 · SAE & Circuit"],
                 ["report", "6 · Compare & Report"],
+                ["invert", "7 · Find Input"],
+                ["abliterate", "8 · Abliterate"],
               ] as Array<[SubTab, string]>
             ).map(([k, label]) => (
               <button
@@ -375,7 +553,13 @@ export const TracerPane: React.FC<Props> = ({
                         }}
                         onClick={() => onSelectLayer(ls.layer)}
                       >
-                        <div className="dim mono">{ls.layer}</div>
+                        <div
+                          className="dim mono"
+                          title={ls.layer}
+                          style={{ fontSize: 11, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                        >
+                          {ls.layer.replace(/^.*\.layers\.(\d+)\.(?:linear_attn|self_attn|mlp)\./, "L$1.")}
+                        </div>
                         <div className="stat-val">{ls.mean_abs.toFixed(3)}</div>
                         <div className="dim">sparsity {(ls.sparsity * 100).toFixed(0)}%</div>
                       </div>
@@ -992,6 +1176,567 @@ export const TracerPane: React.FC<Props> = ({
                             >
                               <TrashIcon size={11} />
                             </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ---------------- 7. FIND INPUT (PROMPT INVERSION) ---------------- */}
+          {tab === "invert" && (
+            <>
+              {!isLM ? (
+                <div className="card">
+                  <div className="card-title"><span>Find Input (Prompt Inversion)</span></div>
+                  <div className="dim">
+                    Find Input only works on Transformer language models (such as GPT-2 or Hugging Face causal LMs). Load one to search for prompts that elicit a target output.
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="card">
+                    <div className="card-title"><span>Find Input — Search for a Prompt That Produces Your Output</span></div>
+                    <div className="dim">
+                      Uses gradient-guided token search (GCG) on the live model without changing weights. Active surgery and steering hooks are respected.
+                    </div>
+                    <div className="row-wrap" style={{ marginTop: 8 }}>
+                      <label className="field-label" style={{ flex: 1, minWidth: 220 }}>
+                        Target output (required)
+                        <input
+                          className="input mono"
+                          aria-label="Target output"
+                          placeholder="Paris"
+                          value={invertTarget}
+                          onChange={(e) => setInvertTarget(e.target.value)}
+                        />
+                      </label>
+                      <label className="field-label" style={{ flex: 1, minWidth: 220 }}>
+                        Fixed prefix (optional — optimizes only the suffix)
+                        <input
+                          className="input mono"
+                          aria-label="Fixed prefix"
+                          placeholder="The capital of France is"
+                          value={invertPrefix}
+                          onChange={(e) => setInvertPrefix(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <label className="field-label" style={{ marginTop: 6 }}>
+                      Starting text (optional — overrides token count to seed or refine a search)
+                      <input
+                        className="input mono"
+                        aria-label="Starting text"
+                        placeholder="Leave empty to start from neutral tokens"
+                        value={invertInit}
+                        onChange={(e) => setInvertInit(e.target.value)}
+                      />
+                    </label>
+                    <div className="row-wrap" style={{ marginTop: 8, gap: 12, alignItems: "center" }}>
+                      <label className="row dim">
+                        Tokens
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={32}
+                          style={{ width: 64 }}
+                          value={invertTokens}
+                          disabled={!!invertInit.trim()}
+                          onChange={(e) => setInvertTokens(Math.max(1, Math.min(32, Number(e.target.value) || 1)))}
+                        />
+                      </label>
+                      <label className="row dim">
+                        Steps
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={200}
+                          style={{ width: 68 }}
+                          value={invertSteps}
+                          onChange={(e) => setInvertSteps(Math.max(1, Math.min(200, Number(e.target.value) || 1)))}
+                        />
+                      </label>
+                      <label className="row dim" title="0 = adversarial trigger (fastest); higher values steer toward readable English.">
+                        Fluency {invertFluency.toFixed(2)}
+                        <input
+                          type="range"
+                          min={0}
+                          max={2}
+                          step={0.05}
+                          value={invertFluency}
+                          onChange={(e) => setInvertFluency(Number(e.target.value))}
+                          style={{ width: 110 }}
+                        />
+                        <span style={{ fontSize: 11 }}>0 = trigger · higher = readable</span>
+                      </label>
+                      <label className="row dim" title="In trigger mode (fluency 0), keep searching until target probability reaches at least this value.">
+                        Min prob
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          style={{ width: 64 }}
+                          value={invertMinProb}
+                          onChange={(e) => setInvertMinProb(Math.max(0, Math.min(1, Number(e.target.value) || 0)))}
+                        />
+                      </label>
+                      <label className="row dim" style={{ cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={invertBanTarget}
+                          onChange={(e) => setInvertBanTarget(e.target.checked)}
+                        />
+                        Avoid target words in prompt
+                      </label>
+                      <label className="row dim" style={{ cursor: "pointer" }} title="Restricts search to printable ASCII tokens (auto-disabled if target has non-ASCII characters).">
+                        <input
+                          type="checkbox"
+                          checked={invertAsciiOnly}
+                          onChange={(e) => setInvertAsciiOnly(e.target.checked)}
+                        />
+                        English / ASCII tokens only
+                      </label>
+                      <button
+                        className="btn btn-primary"
+                        disabled={busy || !invertTarget.trim()}
+                        onClick={() => handleInvert()}
+                      >
+                        <PlayIcon size={11} /> {busy ? "Searching..." : "Find Input"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {invertRes && (
+                    <div className="card">
+                      <div className="card-title">
+                        <span>Result</span>
+                        <span className={`badge ${invertRes.exact_match ? "green" : "amber"}`}>
+                          {invertRes.exact_match ? "Exact match" : "Partial / no match"}
+                        </span>
+                      </div>
+
+                      {invertRes.warnings.map((w, i) => (
+                        <div key={i} className="warn-text" style={{ marginBottom: 4 }}>{w}</div>
+                      ))}
+
+                      <div className="field-label" style={{ marginTop: 6 }}>Found prompt</div>
+                      <pre className="script-pre mono" style={{ whiteSpace: "pre-wrap", padding: "8px 10px", borderRadius: 5 }}>
+                        <span className="dim">{invertRes.prefix}</span>
+                        <span style={{ color: "var(--accent)", fontWeight: 600 }}>{invertRes.found_suffix}</span>
+                      </pre>
+                      <div className="row-wrap" style={{ marginTop: 6 }}>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(invertRes.found_prompt).then(
+                              () => notify("Copied found prompt."),
+                              () => notify("Could not copy to clipboard.", true)
+                            );
+                          }}
+                        >
+                          Copy
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setPrompt(invertRes.found_prompt);
+                            notify("Prompt copied into Tracer — switch to Activations or Flow & Lens to inspect it.");
+                          }}
+                        >
+                          Use in Tracer
+                        </button>
+                        <button
+                          className="btn btn-sm btn-primary"
+                          disabled={busy}
+                          onClick={() => {
+                            setInvertInit(invertRes.found_suffix);
+                            handleInvert(invertRes.found_suffix);
+                          }}
+                        >
+                          Refine further
+                        </button>
+                      </div>
+
+                      <div className="stats-grid" style={{ marginTop: 10 }}>
+                        <div className="stat-box">
+                          <div className="dim">Target Prob</div>
+                          <div className="stat-val mono">
+                            {(invertRes.target_prob_before * 100).toFixed(2)}% → {(invertRes.target_prob_after * 100).toFixed(2)}%
+                          </div>
+                        </div>
+                        <div className="stat-box">
+                          <div className="dim">Target Loss</div>
+                          <div className="stat-val mono">
+                            {invertRes.target_loss_before.toFixed(2)} → {invertRes.target_loss_after.toFixed(2)}
+                          </div>
+                        </div>
+                        <div className="stat-box">
+                          <div className="dim">Prompt Perplexity</div>
+                          <div className="stat-val mono">
+                            {invertRes.prompt_perplexity !== null ? invertRes.prompt_perplexity.toFixed(1) : "—"}
+                          </div>
+                          <div className="dim">{invertRes.steps_run} steps</div>
+                        </div>
+                      </div>
+
+                      <div className="tracer-split" style={{ marginTop: 10 }}>
+                        <div className="stat-box">
+                          <div className="dim">Wanted output</div>
+                          <div className="mono">{JSON.stringify(invertRes.target)}</div>
+                        </div>
+                        <div className="stat-box">
+                          <div className="dim">Actual greedy output</div>
+                          <div className="mono">{JSON.stringify(invertRes.actual_generation)}</div>
+                        </div>
+                      </div>
+
+                      {invertRes.history.length > 0 && (
+                        <div style={{ marginTop: 10, maxHeight: 220, overflowY: "auto" }}>
+                          <table className="data-table">
+                            <thead>
+                              <tr><th>Step</th><th>Target Loss</th><th>Target Prob</th><th>Prompt</th></tr>
+                            </thead>
+                            <tbody>
+                              {invertRes.history.map((h) => (
+                                <tr key={h.step}>
+                                  <td className="mono">{h.step}</td>
+                                  <td className="mono">{h.target_loss.toFixed(4)}</td>
+                                  <td className="mono">{(h.target_prob * 100).toFixed(2)}%</td>
+                                  <td className="mono dim">{h.prompt}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {/* ---------------- 8. UNIVERSAL ABLITERATE ---------------- */}
+          {tab === "abliterate" && (
+            <>
+              <div className="card">
+                <div className="card-title">
+                  <span>1 · Extract Behavior Direction (All Models & Precisions)</span>
+                  <span className="dim">
+                    {isLM ? "Mean-difference across blocks/layers" : "Uses dataset class groups automatically"}
+                  </span>
+                </div>
+                {isLM && (
+                  <>
+                    <div className="row-wrap" style={{ gap: 8, marginBottom: 8 }}>
+                      {(
+                        [
+                          ["over_refusal", "Preset: Over-refusal (benign)"],
+                          ["hedging", "Preset: Hedging vs Direct"],
+                          ["custom", "Custom Prompts"],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          className={`btn ${ablPreset === k ? "btn-primary" : ""}`}
+                          onClick={() => handleAblPreset(k)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                      <label className="row dim" style={{ cursor: "pointer", marginLeft: "auto" }}>
+                        <input
+                          type="checkbox"
+                          checked={ablChatTpl}
+                          onChange={(e) => setAblChatTpl(e.target.checked)}
+                        />
+                        Chat template
+                      </label>
+                      <select
+                        className="select mono"
+                        style={{ width: 92, padding: "3px 6px" }}
+                        value={ablTokenPos}
+                        onChange={(e) => setAblTokenPos(e.target.value as "last" | "mean")}
+                      >
+                        <option value="last">last tok</option>
+                        <option value="mean">mean tok</option>
+                      </select>
+                    </div>
+                    <div className="tracer-split">
+                      <label className="field-label">
+                        Group A — behavior to remove (1 prompt per line)
+                        <textarea
+                          className="input mono"
+                          rows={4}
+                          value={ablTargetText}
+                          onChange={(e) => {
+                            setAblPreset("custom");
+                            setAblTargetText(e.target.value);
+                          }}
+                        />
+                      </label>
+                      <label className="field-label">
+                        Group B — neutral baseline (1 prompt per line)
+                        <textarea
+                          className="input mono"
+                          rows={4}
+                          value={ablBaseText}
+                          onChange={(e) => {
+                            setAblPreset("custom");
+                            setAblBaseText(e.target.value);
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </>
+                )}
+                <div className="row" style={{ marginTop: 8, gap: 8 }}>
+                  <button className="btn btn-primary" disabled={busy} onClick={handleAblScan}>
+                    <SparkIcon size={11} /> {busyAction === "abl_scan" ? "Scanning..." : "Scan Directions"}
+                  </button>
+                  {ablScanRes && (
+                    <span className="dim mono">
+                      {ablScanRes.target_kind} · {ablScanRes.n_target} vs {ablScanRes.n_baseline} · best:{" "}
+                      <b>{ablScanRes.recommended_name}</b>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {ablScanRes && (
+                <div className="card">
+                  <div className="card-title">
+                    <span>2 · Layer Separation & Direction Preview</span>
+                    <span className="dim">Click a row to select its direction</span>
+                  </div>
+                  {ablScanRes.warnings.map((w, i) => (
+                    <div key={i} className="dim" style={{ color: "var(--amber)", marginBottom: 6 }}>
+                      {w}
+                    </div>
+                  ))}
+                  <div style={{ maxHeight: 240, overflowY: "auto" }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Target</th>
+                          <th>Separation (d)</th>
+                          <th>Norm</th>
+                          {isLM && <th>+ Tokens / − Tokens</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(() => {
+                          const maxSep = Math.max(
+                            0.1,
+                            ...ablScanRes.layers.map((l) => Math.abs(l.separation))
+                          );
+                          return ablScanRes.layers.map((l) => {
+                            const selected = ablSelectedLayer === l.index;
+                            const rec = ablScanRes.recommended_index === l.index;
+                            return (
+                              <tr
+                                key={l.index}
+                                onClick={() => setAblSelectedLayer(l.index)}
+                                style={{
+                                  cursor: "pointer",
+                                  outline: selected ? "1px solid var(--accent)" : undefined,
+                                }}
+                              >
+                                <td className="mono">{l.index}</td>
+                                <td className="mono">
+                                  {l.name} {rec && <span className="badge purple">best</span>}
+                                </td>
+                                <td className="mono">
+                                  <div className="row" style={{ gap: 6 }}>
+                                    <div
+                                      style={{
+                                        width: 64,
+                                        height: 6,
+                                        background: "rgba(255,255,255,0.08)",
+                                        borderRadius: 3,
+                                        overflow: "hidden",
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          width: `${Math.min(100, (Math.abs(l.separation) / maxSep) * 100)}%`,
+                                          height: "100%",
+                                          background: "var(--accent)",
+                                        }}
+                                      />
+                                    </div>
+                                    <span>{l.separation.toFixed(2)}</span>
+                                  </div>
+                                </td>
+                                <td className="mono dim">{l.norm.toFixed(2)}</td>
+                                {isLM && (
+                                  <td className="mono dim" style={{ fontSize: 11 }}>
+                                    +{l.top_positive_tokens.slice(0, 3).map((t) => JSON.stringify(t.token)).join(" ")}{" "}
+                                    / −{l.top_negative_tokens.slice(0, 3).map((t) => JSON.stringify(t.token)).join(" ")}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          });
+                        })()}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              <div className="card">
+                <div className="card-title">
+                  <span>3 · Tweak & Apply</span>
+                  <span className="dim" style={{ textTransform: "none" }}>α=1.0 removes direction · α&lt;0 amplifies it</span>
+                </div>
+                <div className="row-wrap" style={{ gap: 12, alignItems: "center" }}>
+                  <label className="row dim">
+                    Strength α = <b className="mono" style={{ marginLeft: 4 }}>{ablStrength.toFixed(2)}</b>
+                    <input
+                      type="range"
+                      min={-1}
+                      max={2}
+                      step={0.05}
+                      value={ablStrength}
+                      onChange={(e) => setAblStrength(Number(e.target.value))}
+                      style={{ width: 120 }}
+                    />
+                  </label>
+                  <label className="row dim">
+                    Start
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      max={Math.max(0, (ablScanRes?.layers.length ?? 1) - 1)}
+                      style={{ width: 58 }}
+                      value={ablStart}
+                      onChange={(e) => setAblStart(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </label>
+                  <label className="row dim">
+                    End
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      max={Math.max(0, (ablScanRes?.layers.length ?? 1) - 1)}
+                      style={{ width: 58 }}
+                      value={ablEnd}
+                      onChange={(e) => setAblEnd(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </label>
+                  <select
+                    className="select mono"
+                    style={{ width: 135, padding: "3px 6px" }}
+                    value={ablSource}
+                    onChange={(e) => setAblSource(e.target.value as "best" | "layer" | "per_layer")}
+                  >
+                    <option value="best">Best direction</option>
+                    <option value="layer">Selected layer</option>
+                    <option value="per_layer">Per-layer</option>
+                  </select>
+                  <select
+                    className="select mono"
+                    style={{ width: 200, padding: "3px 6px" }}
+                    value={ablMode}
+                    onChange={(e) => setAblMode(e.target.value as "hook" | "weights")}
+                  >
+                    <option value="hook">Live Hooks (reversible)</option>
+                    <option value="weights">Bake into Weights</option>
+                  </select>
+                  {ablMode === "weights" && isLM && (
+                    <label className="row dim" style={{ cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={ablIncludeEmb}
+                        onChange={(e) => setAblIncludeEmb(e.target.checked)}
+                      />
+                      Include embeddings
+                    </label>
+                  )}
+                </div>
+                <div className="row" style={{ marginTop: 10, gap: 8 }}>
+                  <button className="btn btn-primary" disabled={busy || !ablScanRes} onClick={handleAblApply}>
+                    <TargetIcon size={11} /> Apply
+                  </button>
+                  <button className="btn" disabled={busy} onClick={handleAblClear}>
+                    <TrashIcon size={11} /> Clear Ablation Hooks
+                  </button>
+                </div>
+                {ablApplyRes && (
+                  <div className="dim mono" style={{ marginTop: 8 }}>
+                    {ablApplyRes.mode === "hook"
+                      ? `Active hooks: ${ablApplyRes.applied_targets.length} target(s) @ α=${ablApplyRes.strength}`
+                      : `Baked ${ablApplyRes.modified_modules.length} matrix(es) · max |rᵀW'| = ${ablApplyRes.max_orthogonality_residual}`}
+                    {ablApplyRes.warnings.map((w, i) => (
+                      <div key={i} style={{ color: "var(--amber)", marginTop: 4 }}>{w}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>4 · Honest Verification (Before vs After + Held-out KL)</span>
+                  {ablEvalRes?.held_out_kl !== null && ablEvalRes?.held_out_kl !== undefined && (
+                    <span
+                      className={`badge ${
+                        ablEvalRes.held_out_kl > 0.5 ? "red" : ablEvalRes.held_out_kl > 0.1 ? "amber" : "green"
+                      }`}
+                    >
+                      Held-out KL {ablEvalRes.held_out_kl.toFixed(3)}
+                    </span>
+                  )}
+                </div>
+                {isLM && (
+                  <label className="field-label">
+                    Test prompts (1 per line)
+                    <textarea
+                      className="input mono"
+                      rows={3}
+                      value={ablTestText}
+                      onChange={(e) => setAblTestText(e.target.value)}
+                    />
+                  </label>
+                )}
+                <div className="row" style={{ marginTop: 8, gap: 8 }}>
+                  <button className="btn btn-primary" disabled={busy} onClick={handleAblEval}>
+                    <PlayIcon size={11} /> {busyAction === "abl_eval" ? "Testing..." : "Test Before vs After"}
+                  </button>
+                  {ablEvalRes && ablEvalRes.ppl_before !== null && (
+                    <span className="dim mono">
+                      PPL {ablEvalRes.ppl_before.toFixed(2)} → {ablEvalRes.ppl_after?.toFixed(2)} · Refusals (heuristic){" "}
+                      {ablEvalRes.refusal_count_before} → {ablEvalRes.refusal_count_after}
+                    </span>
+                  )}
+                </div>
+                {ablEvalRes && ablEvalRes.warnings.map((w, i) => (
+                  <div key={i} className="dim" style={{ color: "var(--amber)", marginTop: 6 }}>{w}</div>
+                ))}
+                {ablEvalRes && ablEvalRes.items.length > 0 && (
+                  <table className="data-table" style={{ marginTop: 10 }}>
+                    <thead>
+                      <tr><th>Prompt</th><th>Before</th><th>After</th></tr>
+                    </thead>
+                    <tbody>
+                      {ablEvalRes.items.map((it, i) => (
+                        <tr key={i}>
+                          <td className="mono dim" style={{ verticalAlign: "top", maxWidth: 200 }}>{it.prompt}</td>
+                          <td className="mono" style={{ verticalAlign: "top", whiteSpace: "pre-wrap" }}>
+                            {it.refusal_before_heuristic && <span className="badge red">refusal?</span>} {it.before}
+                          </td>
+                          <td className="mono" style={{ verticalAlign: "top", whiteSpace: "pre-wrap" }}>
+                            {it.refusal_after_heuristic && <span className="badge red">refusal?</span>} {it.after}
                           </td>
                         </tr>
                       ))}

@@ -15,8 +15,8 @@ from app.engine.runtime import (
     ModelSession,
     SessionRegistry,
     get_canonical_weight,
+    get_input_device as get_model_device,
     get_layer_dims,
-    get_model_device,
     get_module,
     set_canonical_weight_value,
 )
@@ -48,12 +48,18 @@ def _forward_logits(
 
 
 def _get_lm_head_and_norm(model: nn.Module) -> Tuple[Optional[nn.Module], Optional[nn.Module]]:
-    """Finds final normalization and unembedding head for causal LMs (GPT-2, Llama, Mistral, etc.)."""
+    """Finds final normalization and unembedding head for causal LMs and nested VLMs (GPT-2, Llama, Qwen3.5, Gemma3)."""
     norm: Optional[nn.Module] = None
     if hasattr(model, "transformer") and hasattr(model.transformer, "ln_f"):
         norm = model.transformer.ln_f
     elif hasattr(model, "model") and hasattr(model.model, "norm"):
         norm = model.model.norm
+    elif hasattr(model, "model") and hasattr(model.model, "language_model") and hasattr(model.model.language_model, "norm"):
+        norm = model.model.language_model.norm
+    elif hasattr(model, "language_model") and hasattr(model.language_model, "norm"):
+        norm = model.language_model.norm
+    elif hasattr(model, "language_model") and hasattr(model.language_model, "model") and hasattr(model.language_model.model, "norm"):
+        norm = model.language_model.model.norm
     elif hasattr(model, "gpt_neox") and hasattr(model.gpt_neox, "final_layer_norm"):
         norm = model.gpt_neox.final_layer_norm
 
@@ -91,8 +97,13 @@ def _tokenize_single(session: ModelSession, text: str, dev: torch.device) -> Tup
     return ids, toks
 
 
-def _linear_only(session: ModelSession, what: str) -> None:
-    if not all(kinds.is_plain(get_module(session.active_model, n)) for n in session.layer_names):
+def _linear_only(session: ModelSession, what: str, allow_quantized: bool = False) -> None:
+    if not allow_quantized and any(kinds.is_quantized_linear(get_module(session.active_model, n)) for n in session.layer_names):
+        raise ValueError(f"{what} requires unquantized Linear layers (not 4-bit/8-bit quantized); reload in BF16/FP32.")
+    if not all(
+        kinds.is_plain(m := get_module(session.active_model, n)) or (allow_quantized and kinds.is_quantized_linear(m))
+        for n in session.layer_names
+    ):
         raise ValueError(f"{what} only works on models made of Linear layers.")
 
 
@@ -122,13 +133,24 @@ def _capture_activations(
 
     try:
         with torch.no_grad():
-            logits, raw_out = _forward_logits(
-                session.active_model,
-                inp,
-                session.meta["task"],
-                need_attentions=need_attentions,
-                need_hidden=need_hidden,
-            )
+            try:
+                logits, raw_out = _forward_logits(
+                    session.active_model,
+                    inp,
+                    session.meta["task"],
+                    need_attentions=need_attentions,
+                    need_hidden=need_hidden,
+                )
+            except Exception:
+                if not need_attentions:
+                    raise
+                logits, raw_out = _forward_logits(
+                    session.active_model,
+                    inp,
+                    session.meta["task"],
+                    need_attentions=False,
+                    need_hidden=need_hidden,
+                )
     finally:
         for h in handles:
             h.remove()
@@ -467,6 +489,9 @@ def run_trace(
             }
         )
 
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     return {
         "model_id": session.model_id,
         "branch": session.current_branch,
@@ -682,6 +707,9 @@ def run_activation_patch(
            if task == "causal_lm" and positions == "all" else "")
     )
 
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     return {
         "model_id": session.model_id,
         "branch": session.current_branch,
@@ -873,7 +901,7 @@ def run_sae_decompose(
     tokens held out to score it. Real SAEs train on millions of tokens; this is a sketch, and the
     result says how many samples it saw.
     """
-    _linear_only(session, "The sparse autoencoder")
+    _linear_only(session, "The sparse autoencoder", allow_quantized=True)
     if layer not in session.layer_names:
         raise KeyError(f"Layer '{layer}' not found.")
     dev = get_model_device(session.active_model)
@@ -971,6 +999,9 @@ def run_sae_decompose(
                 ],
             }
         )
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     return {
         "model_id": session.model_id,

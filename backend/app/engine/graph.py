@@ -193,6 +193,15 @@ class MultiModelExecutor:
             "execution_order": order,
         }
 
+    def delete_graph(self, graph_id: str) -> Dict[str, Any]:
+        if graph_id not in self.graphs:
+            raise KeyError(f"Graph '{graph_id}' not found.")
+        self.graphs.pop(graph_id, None)
+        self._active_cache.pop(graph_id, None)
+        self._cache_input_hash.pop(graph_id, None)
+        self.store.delete_graph(graph_id)
+        return {"status": "deleted", "graph_id": graph_id}
+
     def get_graph(self, graph_id: str) -> ModelGraph:
         if graph_id not in self.graphs:
             raise KeyError(f"Graph '{graph_id}' not found.")
@@ -262,7 +271,12 @@ class MultiModelExecutor:
         torch.manual_seed(seed)
         with torch.no_grad():
             if task == "causal_lm":
-                text = inp if isinstance(inp, str) else str(inp)
+                if isinstance(inp, str):
+                    text = inp
+                elif isinstance(inp, torch.Tensor):
+                    text = ", ".join(f"{float(v):.4g}" for v in inp.detach().cpu().flatten()[:16])
+                else:
+                    text = str(inp)
                 ids = session.tokenizer(text, return_tensors="pt")["input_ids"].to(dev)
                 gen = model.generate(
                     ids,

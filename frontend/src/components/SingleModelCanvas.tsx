@@ -221,7 +221,15 @@ const Graph: React.FC<{
       >
         <Background color="var(--canvas-dot)" gap={22} size={1.25} />
         <Controls />
-        {nodes.length > 8 && <MiniMap pannable zoomable />}
+        {nodes.length > 8 && (
+          <MiniMap
+            pannable
+            zoomable
+            style={{ background: "#0f1420", border: "1px solid var(--border)" }}
+            maskColor="rgba(10, 14, 24, 0.72)"
+            nodeColor="#4c8dff"
+          />
+        )}
       </ReactFlow>
       <div className="canvas-hint dim">
         Click an arrow for its wiring · + adds a layer · drag from a top dot for a skip wire

@@ -53,6 +53,8 @@ Measure honestly (the tools report this; pass it on to the user):
   and positions "last" to see where the answer forms. trace_circuit: give "answer" and 4+ "prompts" of the same
   task (every 4th is held out); it only means something if it beats its "random_baseline", on "held_out" too.
 - teach_model: give "test_examples"; loss is memorising, test_loss is learning.
+- find_input: give "target" (plus optional "prefix", "fluency_weight", "ban_target_tokens"); report "found_prompt", "exact_match", "actual_generation", "prompt_perplexity" and "warnings".
+- abliterate_scan / abliterate_apply / abliterate_evaluate / abliterate_clear: universal directional ablation (works on Transformers, hybrid DeltaNet/Attention, SSMs, VLMs, quantized NF4/int8, and non-LMs); prefer mode="hook" while tweaking and always report "held_out_kl" and "warnings".
 - One prompt is an anecdote: say how many prompts a number comes from.
 
 Errors come back with the backend's own message: read it, fix the input, retry.

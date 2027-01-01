@@ -1,4 +1,5 @@
 import copy
+import gc
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,14 @@ def get_model_device(model: nn.Module) -> torch.device:
         return torch.device("cpu")
 
 
+def get_input_device(model: nn.Module) -> torch.device:
+    """Device of the model's input embeddings (safe under multi-device offloading)."""
+    embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if embed is not None and hasattr(embed, "weight"):
+        return embed.weight.device
+    return get_model_device(model)
+
+
 def get_layer_dims(mod: nn.Module) -> Tuple[int, int]:
     """Returns (in_features, out_features)."""
     if isinstance(mod, nn.Linear):
@@ -45,6 +54,12 @@ def get_layer_dims(mod: nn.Module) -> Tuple[int, int]:
 
 def get_canonical_weight(mod: nn.Module) -> torch.Tensor:
     """Always returns shape (out_features, in_features)."""
+    if kinds.is_quantized_linear(mod):
+        if hasattr(mod.weight, "quant_state"):
+            import bitsandbytes.functional as bnb_F
+
+            return bnb_F.dequantize_4bit(mod.weight.data, mod.weight.quant_state).detach()
+        return mod.weight.detach().float()
     if isinstance(mod, nn.Linear):
         return mod.weight.detach()
     if is_conv1d(mod):
@@ -315,6 +330,11 @@ class ModelSession:
         store: WorkspaceStore,
         checkpoint_path: Optional[str] = None,
         local_files_only: bool = False,
+        gguf_file: Optional[str] = None,
+        quantization: str = "auto",
+        device_map: str = "single",
+        subfolder: Optional[str] = None,
+        trust_remote_code: bool = False,
     ) -> None:
         validate_name(model_id, "model_id")
         self.model_id = model_id
@@ -324,6 +344,11 @@ class ModelSession:
         self.store = store
         self.checkpoint_path = checkpoint_path
         self.local_files_only = local_files_only
+        self.gguf_file = gguf_file
+        self.quantization = quantization
+        self.device_map = device_map
+        self.subfolder = subfolder
+        self.trust_remote_code = trust_remote_code
 
         self.tokenizer: Any = None
         self.links: Dict[str, Dict[str, Any]] = {}      # layer -> how its incoming arrow is applied
@@ -338,9 +363,22 @@ class ModelSession:
         self.teacher_checks: List[Any] = []             # what the check sentences gave before that run
         # Held-out sentences every measurement of an LLM uses; never trained on (see facts.CHECKS).
         self.check_prompts: List[str] = list(facts.CHECKS)
-        self.base_model, self.meta = self._load_base_model()
-        self.base_model = self.base_model.to("cpu").eval()
-        self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
+        loaded_model, self.meta = self._load_base_model()
+        self.is_quantized = self.quantization in ("int4", "int8") or any(
+            kinds.is_quantized_linear(m) for m in loaded_model.modules()
+        )
+        self.is_offloaded = bool(getattr(loaded_model, "hf_device_map", None))
+        if self.is_quantized or self.is_offloaded:
+            # Avoid duplicating multi-GB quantized/offloaded models in RAM or VRAM.
+            self.active_model = loaded_model.eval()
+            self.base_model = self.active_model
+            self.device = str(get_input_device(self.active_model))
+        else:
+            self.base_model = loaded_model.to("cpu").eval()
+            self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
+
+        if self.quantization == "auto":
+            self.quantization = self._resolved_precision().lower()
 
         self.layer_names: List[str] = self._discover_layers(self.base_model)
         self.paired_next: Dict[str, str] = self._infer_paired_layers()
@@ -365,6 +403,7 @@ class ModelSession:
         self._hooks: List[Any] = []
         self._last_act_hist: Dict[str, Any] = {}
         self._eval_base_cache: Dict[str, Any] = {}
+        self._last_ablation_scan: Optional[Dict[str, Any]] = None
 
         self.current_branch: str = "main"
         self.script_lines: List[str] = self._initial_script_lines()
@@ -385,11 +424,12 @@ class ModelSession:
             self.orig_out_map[name] = list(range(out_d))
 
     def _initial_script_lines(self) -> List[str]:
+        extra = f", gguf_file={self.gguf_file!r}" if self.gguf_file else ""
         return [
             f"# Auto-generated surgery replay script for model '{self.model_id}' ({self.model_key})",
             f"# Source: {self.source_type} | Branch: main",
             "from app.engine.runtime import SessionRegistry",
-            f"# session = registry.load(model_key={self.model_key!r}, source_type={self.source_type!r}, model_id={self.model_id!r})",
+            f"# session = registry.load(model_key={self.model_key!r}, source_type={self.source_type!r}, model_id={self.model_id!r}{extra})",
         ]
 
     def _load_base_model(self) -> Tuple[nn.Module, Dict[str, Any]]:
@@ -424,33 +464,169 @@ class ModelSession:
         raise ValueError(f"Unsupported source_type: '{self.source_type}'.")
 
     def _load_hf_causal_lm(self, repo_or_path: str) -> Tuple[nn.Module, Dict[str, Any]]:
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(
-            repo_or_path, local_files_only=self.local_files_only
+        from pathlib import Path
+        from transformers import (
+            AutoModelForCausalLM,
+            AutoModelForImageTextToText,
+            AutoProcessor,
+            AutoTokenizer,
         )
-        if tok.pad_token_id is None:
-            tok.pad_token = tok.eos_token
-        try:
-            model = AutoModelForCausalLM.from_pretrained(
-                repo_or_path, local_files_only=self.local_files_only, attn_implementation="eager"
+
+        resolved_repo = repo_or_path
+        resolved_gguf = self.gguf_file
+        p = Path(repo_or_path)
+        if not resolved_gguf and p.suffix.lower() == ".gguf":
+            if not p.is_file():
+                raise ValueError(f"GGUF file not found: '{repo_or_path}'.")
+            resolved_repo = str(p.parent)
+            resolved_gguf = p.name
+
+        tok_kwargs: Dict[str, Any] = {"local_files_only": self.local_files_only}
+        model_kwargs: Dict[str, Any] = {
+            "local_files_only": self.local_files_only,
+            "attn_implementation": "eager",
+            "use_kernels": False,
+        }
+        if self.subfolder:
+            tok_kwargs["subfolder"] = self.subfolder
+            model_kwargs["subfolder"] = self.subfolder
+        if self.trust_remote_code:
+            tok_kwargs["trust_remote_code"] = True
+            model_kwargs["trust_remote_code"] = True
+
+        if resolved_gguf:
+            try:
+                import accelerate  # noqa: F401
+                import gguf  # noqa: F401
+            except ImportError as exc:
+                raise ValueError(
+                    "Loading GGUF files requires the 'gguf' and 'accelerate' packages (pip install gguf accelerate)."
+                ) from exc
+            tok_kwargs["gguf_file"] = resolved_gguf
+            model_kwargs["gguf_file"] = resolved_gguf
+
+        if self.quantization in ("int4", "int8"):
+            if self.device != "cuda" or not torch.cuda.is_available():
+                raise ValueError("4-bit/8-bit quantization requires CUDA.")
+            from transformers import BitsAndBytesConfig
+
+            compute_dt = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            if self.quantization == "int4":
+                model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=compute_dt,
+                    bnb_4bit_use_double_quant=True,
+                )
+            else:
+                model_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            model_kwargs["device_map"] = "auto" if self.device_map == "auto" else {"": 0}
+        else:
+            # Halve VRAM and CPU base_model RAM on BF16-capable CUDA GPUs (fits 1.5B-2B models on 6 GB VRAM).
+            use_bf16 = (
+                self.quantization == "bf16"
+                or (self.quantization == "auto" and self.device == "cuda")
             )
+            if use_bf16 and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+                model_kwargs["dtype"] = torch.bfloat16
+            if self.device_map == "auto":
+                model_kwargs["device_map"] = "auto"
+
+        try:
+            try:
+                tok = AutoTokenizer.from_pretrained(resolved_repo, **tok_kwargs)
+            except Exception:
+                if resolved_gguf:
+                    raise
+                tok = AutoProcessor.from_pretrained(resolved_repo, **tok_kwargs).tokenizer
+            if tok.pad_token_id is None:
+                tok.pad_token = tok.eos_token
+            try:
+                model = AutoModelForCausalLM.from_pretrained(resolved_repo, **model_kwargs)
+            except ValueError as causal_exc:
+                msg_c = str(causal_exc)
+                if resolved_gguf or (
+                    "Unrecognized configuration class" not in msg_c
+                    and "AutoModelForCausalLM" not in msg_c
+                ):
+                    raise
+                model = AutoModelForImageTextToText.from_pretrained(resolved_repo, **model_kwargs)
         except Exception as exc:
-            if "weights_only" not in str(exc):
-                raise
-            # torch's own message suggests turning the safety check off; don't pass that on
-            raise ValueError(
-                f"'{repo_or_path}' only has old-style pickle weights, which can run code when opened. "
-                "Pick a model that ships .safetensors files."
-            ) from exc
+            msg = str(exc)
+            if "weights_only" in msg:
+                # torch's own message suggests turning the safety check off; don't pass that on
+                raise ValueError(
+                    f"'{resolved_repo}' only has old-style pickle weights, which can run code when opened. "
+                    "Pick a model that ships .safetensors files."
+                ) from exc
+            if resolved_gguf:
+                raise ValueError(
+                    f"Could not load GGUF '{resolved_gguf}' from '{resolved_repo}': {msg}. "
+                    "Supported GGUF architectures include llama, qwen2, qwen3, gemma2, gemma3, mistral, phi3, gpt2, falcon, starcoder2, and stablelm."
+                ) from exc
+            raise
         self.tokenizer = self.base_tokenizer = tok
-        arch = getattr(model.config, "model_type", "causal_lm")
-        return model, {
+        text_cfg = getattr(model.config, "text_config", None) or model.config
+        arch = getattr(text_cfg, "model_type", None) or getattr(model.config, "model_type", "causal_lm")
+        meta: Dict[str, Any] = {
             "task": "causal_lm",
             "arch_family": f"hf_{arch}",
             "default_prompt": "The capital of France is",
-            "vocab_size": int(getattr(model.config, "vocab_size", 0)),
+            "vocab_size": int(getattr(text_cfg, "vocab_size", 0)),
+            "quantization": self.quantization,
+            "device_map": self.device_map,
         }
+        if resolved_gguf:
+            meta["gguf_file"] = resolved_gguf
+        if self.subfolder:
+            meta["subfolder"] = self.subfolder
+        return model, meta
+
+    def _resolved_precision(self, mod: Optional[nn.Module] = None) -> str:
+        target = mod if mod is not None else self.active_model
+        if mod is not None and kinds.is_quantized_linear(mod):
+            return "INT4" if getattr(mod.weight, "quant_state", None) is not None else "INT8"
+        if mod is None and self.quantization in ("int4", "int8"):
+            return self.quantization.upper()
+        for p in target.parameters():
+            if p.is_floating_point():
+                if p.dtype == torch.bfloat16:
+                    return "BF16"
+                if p.dtype == torch.float16:
+                    return "FP16"
+                return "FP32"
+        return "FP32"
+
+    def capabilities(self) -> Dict[str, bool]:
+        is_lm = self.meta.get("task") == "causal_lm"
+        has_blocks = False
+        has_heads = False
+        if is_lm:
+            try:
+                blks = llm.find_blocks(self.active_model)
+                has_blocks = len(blks) > 0
+                has_heads = any(b.proj is not None and b.heads > 0 for b in blks)
+            except Exception:
+                pass
+        writable = not self.is_quantized
+        return {
+            "infer": True,
+            "blocks": has_blocks,
+            "head_surgery": has_heads,
+            "weight_edit": writable,
+            "fact_edit": is_lm and has_blocks and writable and not self.is_offloaded,
+            "lora_teach": is_lm and has_blocks,
+            "find_input": is_lm and hasattr(self.active_model, "get_input_embeddings") and self.active_model.get_input_embeddings() is not None,
+            "tracer": True,
+            "code_editor": not is_lm and writable,
+        }
+
+    def _require_writable(self, action: str) -> None:
+        if self.is_quantized:
+            raise ValueError(
+                f"{action} is not available on 4-bit/8-bit quantized models; reload in BF16/FP32. "
+                "Blocks, head scaling, steering, LoRA teaching, Tracer, and Find Input still work."
+            )
 
     def _discover_layers(self, model: nn.Module) -> List[str]:
         names = [
@@ -578,9 +754,21 @@ class ModelSession:
 
             self._hooks.append(get_module(self.active_model, ins["before"]).register_forward_pre_hook(_feed))
 
+        part_dtype = (
+            torch.bfloat16
+            if self.is_quantized and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            else (torch.float16 if self.is_quantized else next(self.active_model.parameters()).dtype)
+        )
         for spec in self.additions:
             if spec["id"] not in self.parts:
-                self.parts[spec["id"]] = llm.build(self.reference_model(), spec).to(self.device)
+                dev = self.device
+                if self.is_offloaded and spec.get("type") != "lora":
+                    try:
+                        blk = llm.find_blocks(self.active_model)[spec["block"]]
+                        dev = next(blk.module.parameters()).device
+                    except Exception:
+                        pass
+                self.parts[spec["id"]] = llm.build(self.reference_model(), spec).to(dev, dtype=part_dtype)
         self._hooks.extend(llm.install(self.active_model, self.blocks, self.additions, self.parts))
         if getattr(self.active_model, "generation_config", None) is not None:
             # added parts don't keep a text cache, so generate the slow, exact way while any exist
@@ -628,11 +816,16 @@ class ModelSession:
                             if w is not None and w.shape == (t.shape[-1], src_t.shape[-1]):
                                 t = t + float(conn["alpha"]) * F.linear(src_t, w.to(device=t.device, dtype=t.dtype))
 
-                    # 2. Apply reversible concept steering vector (additive hook)
+                    # 2. Apply reversible concept steering or directional ablation (hook)
                     if _steer is not None:
                         vec = _steer["vector"]
                         if vec.shape[0] == t.shape[-1]:
-                            t = t + float(_steer["alpha"]) * vec.to(device=t.device, dtype=t.dtype)
+                            v = vec.to(device=t.device, dtype=t.dtype)
+                            if _steer.get("mode") == "ablate":
+                                proj = (t * v).sum(dim=-1, keepdim=True)
+                                t = t - float(_steer["alpha"]) * proj * v
+                            else:
+                                t = t + float(_steer["alpha"]) * v
 
                     # 3. Apply neuron-level soft mask
                     if _mask_cpu is not None and _mask_cpu.shape[0] == t.shape[-1]:
@@ -652,11 +845,42 @@ class ModelSession:
 
             self._hooks.append(mod.register_forward_hook(_make_hook(name, mask, steer, s_list, d_list)))
 
+        # Block-level (residual stream) steering / ablation hooks for targets outside self.layer_names.
+        layer_set = set(self.layer_names)
+        for name, steer in self.steering_vectors.items():
+            if name in layer_set:
+                continue
+            try:
+                mod = self.active_model.get_submodule(name)
+            except AttributeError:
+                continue
+
+            def _make_block_steer_hook(_steer: Dict[str, Any]):
+                def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+                    is_tuple = isinstance(out, tuple)
+                    t = out[0] if is_tuple else out
+                    if not isinstance(t, torch.Tensor):
+                        return out
+                    vec = _steer["vector"]
+                    if vec.shape[0] == t.shape[-1]:
+                        v = vec.to(device=t.device, dtype=t.dtype)
+                        if _steer.get("mode") == "ablate":
+                            proj = (t * v).sum(dim=-1, keepdim=True)
+                            t = t - float(_steer["alpha"]) * proj * v
+                        else:
+                            t = t + float(_steer["alpha"]) * v
+                    return (t,) + out[1:] if is_tuple else t
+
+                return _hook
+
+            self._hooks.append(mod.register_forward_hook(_make_block_steer_hook(steer)))
+
     # -------------------- Direct Parameter, Edge & Skip Surgery --------------------
 
     def edit_parameter(
         self, layer: str, param: str, index: List[int], value: float
     ) -> Dict[str, Any]:
+        self._require_writable("Editing a single weight")
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
         self._require_linear(layer, "Editing a single weight")
@@ -996,6 +1220,7 @@ class ModelSession:
 
     def set_layout(self, order: List[int]) -> Dict[str, Any]:
         """Moves, copies and deletes whole blocks: position n gets the block now at order[n]."""
+        self._require_writable("Moving or deleting blocks")
         blocks = llm.find_blocks(self.active_model)
         order = [int(i) for i in order]
         if not order or any(not 0 <= i < len(blocks) for i in order):
@@ -1054,6 +1279,7 @@ class ModelSession:
         mlp: Optional[int] = None, words: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Changes the model's sizes and adds words. Weights that still fit are kept."""
+        self._require_writable("Resizing the model")
         llm.find_blocks(self.active_model)
         if self.blocks or self.additions or self.soft_masks and any((v == 0).any() for v in self.soft_masks.values()) \
                 or self.links or self.inserts or self.extra_connections or self.steering_vectors or self.precision_map \
@@ -1171,6 +1397,7 @@ class ModelSession:
 
     def widen_mlp(self, block: int, count: int = 16) -> Dict[str, Any]:
         """Adds neurons inside a block's MLP without changing what the model says."""
+        self._require_writable("Widening the MLP")
         blocks = llm.find_blocks(self.active_model)
         if not 0 <= block < len(blocks):
             raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
@@ -1204,6 +1431,7 @@ class ModelSession:
     def change_fact(self, prompt: str, answer: str, block: Optional[int] = None, subject: Optional[str] = None,
                     rewordings: Optional[List[str]] = None, train_on: Optional[List[str]] = None) -> Dict[str, Any]:
         """Edits one MLP layer so `prompt` is answered with `answer`. Undoable, saved in branches."""
+        self._require_writable("Fact editing")
         blocks = llm.find_blocks(self.active_model)
         if block is None:  # with a subject, a later block's attention must carry the change to the answer
             block = (len(blocks) - 1) // 2 if subject and subject.strip() else len(blocks) // 2
@@ -1292,6 +1520,8 @@ class ModelSession:
         solo: bool = False,
         next_layer: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if mode in ("hard_zero", "physical_slice"):
+            self._require_writable(f"Neuron {mode}")
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
         mod = get_module(self.active_model, layer)
@@ -1540,6 +1770,7 @@ class ModelSession:
                 "layer": layer,
                 "label": str(entry.get("label", "concept")),
                 "alpha": float(entry["alpha"]),
+                "mode": str(entry.get("mode", "add")),
                 "dim": int(entry["vector"].numel()),
                 "norm": round(float(entry["vector"].float().norm().item()), 6),
             }
@@ -1553,15 +1784,29 @@ class ModelSession:
         alpha: float = 1.0,
         label: str = "concept",
         normalize: bool = True,
+        mode: str = "add",
     ) -> Dict[str, Any]:
-        if layer not in self.layer_names:
-            raise KeyError(f"Layer '{layer}' not found.")
-        mod = get_module(self.active_model, layer)
-        _, out_d = get_layer_dims(mod)
-        if not vector or len(vector) != out_d:
-            raise ValueError(
-                f"Steering vector length ({len(vector)}) must match layer '{layer}' out_features ({out_d})."
-            )
+        if mode not in ("add", "ablate"):
+            raise ValueError("Steering mode must be 'add' or 'ablate'.")
+        if layer in self.layer_names:
+            mod = get_module(self.active_model, layer)
+            _, out_d = get_layer_dims(mod)
+            if not vector or len(vector) != out_d:
+                raise ValueError(
+                    f"Steering vector length ({len(vector)}) must match layer '{layer}' out_features ({out_d})."
+                )
+        else:
+            try:
+                self.active_model.get_submodule(layer)
+            except AttributeError as exc:
+                raise KeyError(f"Layer or block '{layer}' not found.") from exc
+            if not vector:
+                raise ValueError("Steering vector cannot be empty.")
+            hidden_sz = getattr(llm._text_config(self.active_model), "hidden_size", None)
+            if hidden_sz is not None and len(vector) != int(hidden_sz):
+                raise ValueError(
+                    f"Steering vector length ({len(vector)}) must match block '{layer}' hidden_size ({hidden_sz})."
+                )
         vec = torch.tensor(vector, dtype=torch.float32)
         if not torch.isfinite(vec).all():
             raise ValueError("Steering vector must contain only finite numbers.")
@@ -1577,19 +1822,33 @@ class ModelSession:
             "vector": vec.cpu().contiguous(),
             "alpha": float(alpha),
             "label": clean_label,
+            "mode": mode,
         }
         self._install_hooks()
         compact_vec = [round(float(x), 6) for x in vec.tolist()]
         self.script_lines.append(
-            f"session.set_steering_vector({layer!r}, {compact_vec!r}, alpha={float(alpha)!r}, label={clean_label!r}, normalize=False)"
+            f"session.set_steering_vector({layer!r}, {compact_vec!r}, alpha={float(alpha)!r}, label={clean_label!r}, normalize=False, mode={mode!r})"
         )
         return {
             "status": "steering_set",
             "layer": layer,
             "label": clean_label,
             "alpha": float(alpha),
+            "mode": mode,
             "dim": int(vec.numel()),
             "norm": round(float(vec.norm().item()), 6),
+            "active_steering": self.list_steering_vectors(),
+        }
+
+    def clear_ablation_hooks(self) -> Dict[str, Any]:
+        keys = [k for k, v in self.steering_vectors.items() if v.get("mode") == "ablate"]
+        for k in keys:
+            self.steering_vectors.pop(k, None)
+        if keys:
+            self._install_hooks()
+            self.script_lines.append("session.clear_ablation_hooks()")
+        return {
+            "cleared": len(keys),
             "active_steering": self.list_steering_vectors(),
         }
 
@@ -1619,6 +1878,7 @@ class ModelSession:
     # -------------------- Phase 3: Per-Layer Mixed Precision --------------------
 
     def set_layer_precision(self, layer: str, precision: str) -> Dict[str, Any]:
+        self._require_writable("Per-layer precision changes")
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
         prec = precision.upper()
@@ -1688,6 +1948,7 @@ class ModelSession:
                     "vector": entry["vector"].detach().cpu().float().tolist(),
                     "alpha": float(entry["alpha"]),
                     "label": str(entry.get("label", "concept")),
+                    "mode": str(entry.get("mode", "add")),
                 }
                 for layer, entry in self.steering_vectors.items()
             },
@@ -1703,7 +1964,7 @@ class ModelSession:
             parent=actual_parent,
             message=message,
             meta=meta,
-            deltas=self._extract_deltas(),
+            deltas={} if (self.is_quantized or (actual_parent is None and branch_name == "main")) else self._extract_deltas(),
             masks=self.soft_masks,
             extra_conn_weights={**self.extra_conn_weights, **trained},
             precision_backups=self._fp32_weight_backups,
@@ -1777,16 +2038,29 @@ class ModelSession:
 
         raw_steering = meta.get("steering_vectors", {})
         self.steering_vectors = {}
+        hidden_sz = getattr(llm._text_config(self.active_model), "hidden_size", None)
         for layer, entry in raw_steering.items():
-            if layer in self.layer_names and isinstance(entry, dict) and "vector" in entry:
-                vec = torch.tensor(entry["vector"], dtype=torch.float32).cpu().contiguous()
+            if not (isinstance(entry, dict) and "vector" in entry):
+                continue
+            vec = torch.tensor(entry["vector"], dtype=torch.float32).cpu().contiguous()
+            if not torch.isfinite(vec).all():
+                continue
+            if layer in self.layer_names:
                 _, out_d = get_layer_dims(get_module(self.active_model, layer))
-                if vec.numel() == out_d and torch.isfinite(vec).all():
-                    self.steering_vectors[layer] = {
-                        "vector": vec,
-                        "alpha": float(entry.get("alpha", 1.0)),
-                        "label": str(entry.get("label", "concept")),
-                    }
+                ok = vec.numel() == out_d
+            else:
+                try:
+                    self.active_model.get_submodule(layer)
+                    ok = vec.numel() > 0 and (hidden_sz is None or vec.numel() == int(hidden_sz))
+                except AttributeError:
+                    ok = False
+            if ok:
+                self.steering_vectors[layer] = {
+                    "vector": vec,
+                    "alpha": float(entry.get("alpha", 1.0)),
+                    "label": str(entry.get("label", "concept")),
+                    "mode": str(entry.get("mode", "add")),
+                }
 
         self.precision_map = dict(meta.get("precision_map", {}))
         self._fp32_weight_backups = dict(backups)
@@ -1842,22 +2116,28 @@ class ModelSession:
                     _, base_out_d = get_layer_dims(base_mod)
                 except (AttributeError, KeyError, IndexError):
                     base_out_d = out_d
-                w = get_canonical_weight(mod).cpu().float()
-                b = (
-                    mod.bias.detach().cpu().float()
-                    if isinstance(getattr(mod, "bias", None), torch.Tensor)  # LSTM/GRU: just a flag
-                    else None
-                )
-                param_count = sum(p.numel() for p in mod.parameters())
-                sparsity = float((w.abs() <= 1e-8).float().mean().item())
-                mask = self.soft_masks.get(name)
-                hard_mask = w.abs().sum(dim=1) <= 1e-8
-                soft_mask_bool = (
-                    (mask == 0.0) if mask is not None else torch.zeros(out_d, dtype=torch.bool)
-                )
-                soft_muted = int(soft_mask_bool.sum().item())
-                hard_zeroed = int(hard_mask.sum().item())
-                active_neurons = int((~(hard_mask | soft_mask_bool)).sum().item())
+                if kinds.is_quantized_linear(mod):
+                    param_count = in_d * out_d
+                    sparsity = 0.0
+                    mask = self.soft_masks.get(name)
+                    soft_mask_bool = (
+                        (mask == 0.0) if mask is not None else torch.zeros(out_d, dtype=torch.bool)
+                    )
+                    soft_muted = int(soft_mask_bool.sum().item())
+                    hard_zeroed = 0
+                    active_neurons = out_d - soft_muted
+                else:
+                    w = get_canonical_weight(mod)
+                    param_count = sum(p.numel() for p in mod.parameters())
+                    sparsity = float((w.abs() <= 1e-8).sum().item()) / max(1, w.numel())
+                    mask = self.soft_masks.get(name)
+                    hard_mask = (w.abs().sum(dim=1) <= 1e-8).cpu()
+                    soft_mask_bool = (
+                        (mask == 0.0) if mask is not None else torch.zeros(out_d, dtype=torch.bool)
+                    )
+                    soft_muted = int(soft_mask_bool.sum().item())
+                    hard_zeroed = int(hard_mask.sum().item())
+                    active_neurons = int((~(hard_mask | soft_mask_bool)).sum().item())
 
                 nodes.append(
                     {
@@ -1877,7 +2157,7 @@ class ModelSession:
                         "active_neurons": active_neurons,
                         "paired_next_layer": self.paired_next.get(name),
                         "inserted": any(ins["name"] == name for ins in self.inserts),
-                        "precision": self.precision_map.get(name, "FP32"),
+                        "precision": self.precision_map.get(name, self._resolved_precision(mod)),
                     }
                 )
                 if idx > 0:
@@ -2005,7 +2285,7 @@ class ModelSession:
                             "is_zero": abs(val) <= 1e-8,
                             "is_neuron_muted": is_soft,
                             "is_edge_soft_muted": f"{o}:{i}" in edge_mutes,
-                            **({} if kinds.is_plain(mod) else {"kernel": kinds.kernel(mod, o, i)}),
+                            **({} if (kinds.is_plain(mod) or kinds.is_quantized_linear(mod)) else {"kernel": kinds.kernel(mod, o, i)}),
                         }
                     )
             return {
@@ -2038,8 +2318,15 @@ class SessionRegistry:
         device: Optional[str] = None,
         checkpoint_path: Optional[str] = None,
         local_files_only: bool = False,
+        gguf_file: Optional[str] = None,
+        quantization: str = "auto",
+        device_map: str = "single",
+        subfolder: Optional[str] = None,
+        trust_remote_code: bool = False,
     ) -> ModelSession:
-        cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", model_key).lstrip("_-")[:64] or "model"
+        from pathlib import Path
+        name_src = Path(model_key).stem if model_key.lower().endswith(".gguf") else model_key
+        cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", name_src).lstrip("_-")[:64] or "model"
         resolved_id = model_id or cleaned
         session = ModelSession(
             model_id=resolved_id,
@@ -2049,6 +2336,11 @@ class SessionRegistry:
             store=self.store,
             checkpoint_path=checkpoint_path,
             local_files_only=local_files_only,
+            gguf_file=gguf_file,
+            quantization=quantization,
+            device_map=device_map,
+            subfolder=subfolder,
+            trust_remote_code=trust_remote_code,
         )
         self.sessions[resolved_id] = session
         return session
@@ -2061,8 +2353,11 @@ class SessionRegistry:
         return self.sessions[model_id]
 
     def unload(self, model_id: str) -> None:
-        self.get(model_id)
+        session = self.get(model_id)
+        session._clear_hooks()
         del self.sessions[model_id]
+        del session
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -2073,9 +2368,11 @@ class SessionRegistry:
                 "model_key": s.model_key,
                 "task": s.meta.get("task"),
                 "arch_family": s.meta.get("arch_family"),
-                "device": str(get_model_device(s.active_model)),
+                "device": str(get_input_device(s.active_model)),
+                "quantization": s.quantization,
                 "branch": s.current_branch,
                 "total_params": sum(p.numel() for p in s.active_model.parameters()),
+                "capabilities": s.capabilities(),
             }
             for s in self.sessions.values()
         ]

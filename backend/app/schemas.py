@@ -8,6 +8,11 @@ class LoadModelRequest(BaseModel):
     model_key: str = "xor_mlp"  # "xor_mlp", "mod_add_mlp", "gpt2", or local/HF repo ID
     source_type: Literal["builtin", "huggingface", "safetensors_overlay"] = "builtin"
     checkpoint_path: Optional[str] = None   # Required for source_type="safetensors_overlay"
+    gguf_file: Optional[str] = None         # Optional .gguf filename inside HF repo or local folder
+    quantization: Literal["auto", "none", "bf16", "int8", "int4"] = "auto"
+    device_map: Literal["single", "auto"] = "single"
+    subfolder: Optional[str] = None
+    trust_remote_code: bool = False
     local_files_only: bool = False
     model_id: Optional[str] = None
     device: Optional[str] = None            # "cpu", "cuda", "mps", or None (auto)
@@ -173,6 +178,7 @@ class SteeringVectorRequest(BaseModel):
     alpha: float = 1.0
     label: str = "concept"
     normalize: bool = True
+    mode: Literal["add", "ablate"] = "add"
     run_eval: bool = False
 
 
@@ -222,14 +228,14 @@ class ArchValidateRequest(BaseModel):
     code: str
     transfer_policy: Literal["net2net", "slice", "zero_pad"] = "net2net"
     init_new: Literal["zero_init", "identity_if_square", "keep_init"] = "zero_init"
-    timeout_s: float = Field(10.0, ge=1.0, le=30.0)
+    timeout_s: float = Field(20.0, ge=1.0, le=60.0)
 
 
 class ArchApplyRequest(BaseModel):
     code: str
     transfer_policy: Literal["net2net", "slice", "zero_pad"] = "net2net"
     init_new: Literal["zero_init", "identity_if_square", "keep_init"] = "zero_init"
-    timeout_s: float = Field(12.0, ge=1.0, le=30.0)
+    timeout_s: float = Field(20.0, ge=1.0, le=60.0)
     run_eval: bool = False
 
 
@@ -377,3 +383,46 @@ class TeachRequest(BaseModel):
     resume: bool = False
     part: Optional[str] = None
     test_examples: List[str] = Field(default_factory=list, max_length=50)  # held out: never trained on
+
+
+class PromptInvertRequest(BaseModel):
+    target: str = Field(..., min_length=1, max_length=500)
+    prefix: str = Field("", max_length=2000)
+    init_prompt: str = Field("", max_length=1000)
+    num_tokens: int = Field(6, ge=1, le=32)
+    steps: int = Field(25, ge=1, le=200)
+    fluency_weight: float = Field(0.0, ge=0.0, le=5.0)
+    top_k: int = Field(64, ge=4, le=256)
+    batch_size: int = Field(32, ge=4, le=128)
+    ban_target_tokens: bool = False
+    seed: int = 0
+    min_prob: float = Field(0.5, ge=0.0, le=1.0)
+    ascii_only: bool = True
+
+
+class AbliterateScanRequest(BaseModel):
+    target_prompts: List[str] = Field(default_factory=list, max_length=64)
+    baseline_prompts: List[str] = Field(default_factory=list, max_length=64)
+    preset: Optional[Literal["over_refusal", "hedging"]] = None
+    token_pos: Literal["last", "mean"] = "last"
+    use_chat_template: bool = True
+    top_k_tokens: int = Field(5, ge=0, le=16)
+    target_sample_indices: Optional[List[int]] = None
+    baseline_sample_indices: Optional[List[int]] = None
+
+
+class AbliterateApplyRequest(BaseModel):
+    mode: Literal["hook", "weights"] = "hook"
+    strength: float = Field(1.0, ge=-2.0, le=3.0)
+    start_block: int = Field(0, ge=0)
+    end_block: Optional[int] = Field(None, ge=0)
+    direction_source: Literal["best", "layer", "per_layer"] = "best"
+    direction_layer: Optional[int] = Field(None, ge=0)
+    include_embeddings: bool = False
+    run_eval: bool = False
+
+
+class AbliterateEvalRequest(BaseModel):
+    test_prompts: List[str] = Field(default_factory=list, max_length=32)
+    max_new_tokens: int = Field(48, ge=4, le=200)
+    use_chat_template: bool = True

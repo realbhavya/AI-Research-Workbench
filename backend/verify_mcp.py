@@ -44,7 +44,10 @@ srv.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
 t0 = time.time()
 tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}  # auto-starts the backend
 print(f"backend auto-started in {time.time() - t0:.0f}s; {len(tools)} tools")
-assert len(tools) >= 60 and {"load_model", "infer", "edit_parameter", "undo", "generate_blocks"} <= set(tools)
+assert len(tools) >= 60 and {
+    "load_model", "infer", "edit_parameter", "undo", "generate_blocks", "find_input",
+    "abliterate_scan", "abliterate_apply", "abliterate_evaluate", "abliterate_clear",
+} <= set(tools)
 assert "$defs" in tools["load_model"]["inputSchema"] and "body" in tools["load_model"]["inputSchema"]["properties"]
 assert httpx.get(BASE + "/health").json()["loaded_models"] == 0
 

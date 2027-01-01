@@ -1,6 +1,6 @@
 # AI Workbench
 
-**A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to GPT-2.**
+**A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to 4-bit quantized hybrid VLMs like Qwen3.5-2B.**
 
 <p align="center">
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white"></a>
@@ -57,7 +57,9 @@ It is built for researchers, students and engineers who want to *see* how a netw
 - **Every number is reachable.** Zoom from a model's layers to a heatmap of one layer's weights, to a table with one row per neuron, and edit any value.
 - **Transformer surgery.** Switch heads, blocks, attention, MLPs and normalisations on and off; move, copy or delete blocks; replace attention with an LSTM or GRU and train it to imitate; resize the context, width, heads, MLP or vocabulary.
 - **Fact editing with leak checks.** Change what a model answers for a subject, then see whether the edit spread to similar subjects it never trained on.
-- **Interpretability tools.** Neuron tracing, logit lens, causal activation patching, concept steering, sparse autoencoders and circuit discovery, each compared against a fair baseline.
+- **Universal open-weight loading.** Load BF16/FP32 safetensors, **4-bit NF4 / 8-bit (`bitsandbytes`)**, `device_map="auto"` GPU+CPU offloading, native PyTorch **GGUF** files, hybrid DeltaNet+Attention **VLMs** (`Qwen3.5`, `Gemma3`), `subfolder`, and opt-in `trust_remote_code` — with honest per-model `capabilities` reporting.
+- **Find Input & Abliterate.** Search for prompts that elicit a target output via gradient-guided token search (**GCG**), and extract, tweak live, or permanently bake behavioral/refusal directions across *any* model type with held-out KL capability checks.
+- **Interpretability tools.** Neuron tracing, logit lens, causal activation patching, concept steering, sparse autoencoders (including on 4-bit models) and circuit discovery, each compared against a fair baseline.
 - **Nothing is lost.** Undo, named branches, snapshots and automatic rollback on failure.
 - **Honest measurement.** Side effects are measured on held-out sentences, circuits are compared with random circuits of the same size, and every result says how many prompts it comes from.
 - **Experiment log.** Every change is recorded with its inputs and results, and can be downloaded as a Markdown report with library versions and GPU.
@@ -110,7 +112,7 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 - **Resize:** context length, width, number of heads, MLP size and vocabulary; new words start as the average word.
 - **Change a fact:** a rank-one edit to one MLP layer, keyed on the subject you name (see [below](#can-i-trust-the-numbers)).
 - **Teach it:** LoRA training on your own example sentences, scored on separate test sentences.
-- **Hugging Face:** search and load any open-weight causal language model, or a local folder.
+- **Hugging Face:** search (with `limit`) and inspect repos (size, gating, custom code, **GGUF files**), load any open-weight causal LM, hybrid VLM (`Qwen3.5`, `Gemma3`), local folder, or `.safetensors`/`.gguf` file in BF16, FP32, **8-bit**, or **4-bit NF4** (`bitsandbytes`) with optional `device_map="auto"` offloading, `subfolder`, and opt-in `trust_remote_code`.
 
 ### 2 · Tracer: find out why
 
@@ -120,6 +122,8 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 - **Contrastive concept scan and steering vectors:** find a direction for a concept and push the model along it, reversibly.
 - **Sparse autoencoder:** decompose a layer into sparse features, with explained variance on held-out tokens.
 - **Circuit discovery:** Taylor attribution of edges, tested by ablation against a random circuit of the same size and on held-out prompts.
+- **Find Input (`7 · Find Input`):** read-only **GCG prompt inversion** — specify a desired output (plus optional prefix, starting text, fluency weight, `min_prob`, target-word/subword banning, and ASCII filter) to discover inputs that elicit it, verified by honest decode → re-tokenize → greedy generation.
+- **Abliterate (`8 · Abliterate`):** universal directional ablation across Transformer/hybrid/VLM blocks, SSM/Mamba stacks, and non-LM PyTorch layers — extract mean-difference directions with Cohen's $d$ separation & unembedded top tokens, tweak strength ($\alpha$) live via **reversible hooks** (all precisions/devices) or **bake into weights** (float + 4-bit/8-bit dequantize/re-quantize), and verify Before vs After alongside **held-out KL drift**.
 - **Model comparison and reports:** per-layer weight differences, and Markdown reports saved with each run.
 
 ### 3 · Code: the same model as Python
@@ -133,7 +137,7 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 
 ### 4 · Graph: wire models together
 
-- Connect several models in a graph, with aggregators (`passthrough`, `concat`, `mean`, `weighted_sum`) and bounded feedback loops.
+- Connect several models in a graph, with aggregators (`passthrough`, `concat`, `mean`, `weighted_sum`), bounded feedback loops, and full CRUD (`POST` / `DELETE /graphs/{id}`).
 - Run the whole graph and see how a change in one model spreads to the others.
 - Least-recently-used GPU offloading, and caching of the parts of the graph that did not change.
 
@@ -163,7 +167,7 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 | `gru_recall` | GRU: remember the first of six 0/1 values | CPU, instant |
 | `gpt2` | GPT-2 Small (~124M parameters) | CPU, or a GPU with 4–8 GB |
 
-It can also load any open-weight causal language model from Hugging Face or a local folder (`source_type: "huggingface"`), and `.safetensors` / `.pt` weight overlays. Language-model features are tested with GPT-2 Small and SmolLM2-360M (a Llama-style model).
+It can also load open-weight causal language models, hybrid DeltaNet+Attention VLMs (`Qwen3.5`, `Gemma3`), and native GGUF files (`llama`, `qwen2`, `qwen3`, `gemma2/3`, `mistral`, `phi3`, `gpt2`, etc.) from Hugging Face or a local folder (`source_type: "huggingface"`), plus `.safetensors` / `.pt` weight overlays. Tested across GPT-2 Small, SmolLM2-360M, `Qwen/Qwen2.5-0.5B` (NF4), `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`q4_k_m`), `Qwen/Qwen3.5-2B` (NF4), and `huihui-ai/Huihui-Qwen3.5-2B-abliterated` (NF4).
 
 ---
 
@@ -233,6 +237,8 @@ A model-editing tool can easily produce numbers that look good and mean little. 
 | **Activation patching** | Refuses prompts of different token lengths, compares the two answers you name, averages over several prompt pairs, and can patch only the last word (patching every position mostly shows where the subject is). |
 | **Circuit discovery** | Always compared with a **random circuit of the same size**; scored over several prompts of one task, with every 4th held out; edges scored for the ablation used (mean ablation by default); below 35% of edges it prunes in rounds. Says plainly when a circuit does not beat chance. |
 | **Sparse autoencoder** | Never uses more features than training samples, and reports explained variance on **held-out tokens**. |
+| **Find Input (GCG)** | Decodes, re-tokenizes and greedily verifies every candidate prompt; flags retokenization drift, high perplexity (adversarial vs readable), and missing exact matches honestly. |
+| **Abliterate (directional ablation)** | Measures held-out **KL divergence** and perplexity drift on `check_prompts` disjoint from your prompt sets, reports orthogonality residuals (including 4-bit re-quantization noise), and warns if `held_out_kl > 0.5`. |
 | **Toy models** | Labelled as scored on their training data, which for them is every possible input. |
 | **Merging** | Warns when two models were trained separately. |
 
@@ -244,7 +250,7 @@ Example from GPT-2 Small (each edit takes about 2 seconds on a laptop GPU): movi
 
 `backend/mcp_server.py` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Connect an AI client to it and ask in plain English, for example *"load GPT-2, switch off block 0 and show me how the text changes"*. The AI loads models, changes them, runs them and reports the results, while the browser updates live.
 
-- **Every backend action is a tool.** About 80 tools are generated from the backend's own OpenAPI schema, so new endpoints appear automatically.
+- **Every backend action is a tool.** **87 tools** are generated from the backend's own OpenAPI schema (including `find_input`, `abliterate_*`, and `delete_model_graph`), so new endpoints appear automatically.
 - **It starts the app** if it isn't running (backend, UI and a browser tab), and stops only what it started when the client disconnects.
 - **It guides the AI to measure honestly:** set check sentences, give a subject and rewordings, use several prompts, and report baselines.
 - **Large results** (over 40k characters) are saved to `workspace/mcp_results/`, and the AI gets a preview and the file path.
@@ -317,10 +323,11 @@ The full, interactive reference is at **http://127.0.0.1:8000/docs**. Main group
 | Edit | `POST /models/{id}/surgery/edit`, `/surgery/edge`, `/surgery/link`, `/surgery/layer/insert`, `/precision`, `/undo` |
 | Language models | `GET /models/{id}/blocks`, `POST /models/{id}/blocks/fact`, `/blocks/teach`, `/blocks/resize`, `/blocks/generate` |
 | Measurement | `GET`/`POST /models/{id}/checks` |
-| Tracer | `POST /models/{id}/trace/run`, `/trace/patch`, `/trace/sae`, `/trace/circuit`, `/steering/*` |
+| Tracer | `POST /models/{id}/trace/run`, `/trace/patch`, `/trace/sae`, `/trace/circuit`, `/trace/invert`, `/steering/*` |
+| Abliterate | `POST /models/{id}/abliterate/scan`, `/abliterate/apply`, `/abliterate/evaluate`, `/abliterate/clear` |
 | Code | `GET /models/{id}/arch/code`, `POST /models/{id}/arch/validate`, `/arch/apply`, `/script/run`, `/export` |
 | Branches | `POST /models/{id}/branches/commit`, `/branches/checkout` |
-| Graphs and merging | `/graphs/*`, `POST /graphs/{id}/merge`, `POST /bridge/recommend` |
+| Graphs and merging | `GET`/`POST /graphs`, `DELETE /graphs/{id}`, `/graphs/*`, `POST /graphs/{id}/merge`, `POST /bridge/recommend` |
 | Hugging Face | `GET /hf/search`, `GET /hf/info` |
 | Experiment log | `GET /experiments`, `GET /experiments/report` |
 | Live updates | `WS /ws/live` (pass the token as `?token=`) |
@@ -352,7 +359,9 @@ ai-workbench/
 │   │       ├── llm.py         # Transformer blocks, heads and parts
 │   │       ├── facts.py       # fact editing with leak checks
 │   │       ├── teach.py       # LoRA and imitation training
-│   │       ├── tracer.py      # tracing, patching, SAE, circuits
+│   │       ├── tracer.py      # tracing, patching, SAE (float + int4), circuits
+│   │       ├── invert.py      # GCG prompt inversion (Find Input)
+│   │       ├── abliterate.py  # universal directional ablation (hooks + weight bake)
 │   │       ├── architect.py   # code editing, weight transfer, undo
 │   │       ├── diff.py        # before/after impact measurement
 │   │       ├── graph.py       # multi-model graphs
@@ -369,7 +378,9 @@ ai-workbench/
 │       ├── tutorial.ts        # the spotlight walkthrough
 │       ├── docs.ts            # chapter documentation
 │       └── components/        # canvases, panes, tutorial, help
-├── docs/screenshots/          # images used in this README
+├── docs/
+│   ├── TEST_RESULTS.md        # full QA audit & benchmark report
+│   └── screenshots/           # images used in this README
 ├── verify_ui.py               # browser checks (Playwright)
 ├── .mcp.json                  # MCP setup for Claude Code
 └── workspace/                 # created at run time; not for version control
@@ -391,7 +402,9 @@ Each part of the system has a self-check script. Run them from `backend/` with t
 | `python verify_mcp.py` | The MCP server end to end, on its own port and scratch workspace |
 | `python ../verify_ui.py` | The UI in a real browser (needs both servers running and `pip install playwright && playwright install chromium`) |
 
-The frontend type-checks and builds with `npm run build`.
+The frontend type-checks and builds with `npm run build` (`npx tsc --noEmit --noUnusedLocals --noUnusedParameters`).
+
+See **[docs/TEST_RESULTS.md](docs/TEST_RESULTS.md)** for the full independent QA audit, multi-model matrix (`xor_mlp`, `mod_add_mlp`, `gpt2`, `Qwen2.5-0.5B` NF4, `Qwen2.5-1.5B-Instruct-GGUF`, `Qwen3.5-2B` NF4, `Huihui-Qwen3.5-2B-abliterated`), `Find Input` & `Abliterate` benchmarks, and defect resolution log (**138 PASS initial → 0 open P0/P1 bugs, 87 MCP tools verified, 0 app-origin HTTP 4xx/5xx in live Chrome**).
 
 ---
 
@@ -400,7 +413,9 @@ The frontend type-checks and builds with `npm run build`.
 - **Fact edits** are a simplified rank-one method, not full ROME or MEMIT. Very close subjects can still shift slightly, and wordings that put the subject in a different place only carry over if you train on more phrasings.
 - **Circuits** found from a single prompt describe that sentence, not the task; give several prompts.
 - **GPU memory:** two large jobs at once can fill a small GPU. The request then fails with a clear message, and undoable changes are rolled back.
-- **Language-model features** are tested with GPT-2 Small and SmolLM2-360M; other architectures may need small adjustments.
+- **Language-model features** are tested with GPT-2 Small, SmolLM2-360M, `Qwen2.5-0.5B` (4-bit NF4), `Qwen2.5-1.5B-Instruct-GGUF`, and `Qwen3.5-2B` (4-bit NF4 hybrid DeltaNet+Attention). Other architectures may need small adjustments.
+- **Quantized models (`int4`/`int8`):** direct single-weight editing, ROME fact editing, circuit discovery, widening, layout, and resize require BF16/FP32. Live hooks, head scaling, steering, LoRA teaching, Tracer, SAE, `Find Input`, and `Abliterate` (hooks + dequantize/re-quantize bake with honest residual warning) all work on 4-bit/8-bit.
+- **GGUF models:** PyTorch `transformers`' GGUF loader currently maps standard architectures (`llama`, `qwen2`, `qwen3`, `gemma2/3`, `mistral`, `phi3`, `gpt2`, etc.) and dequantizes to BF16 on load; newer hybrid GGUFs like `qwen35` should be loaded as safetensors in 4-bit NF4.
 - **Code execution:** the code editor, scripts and custom parts run Python on your machine behind an AST safety filter. Treat the app as a local tool and do not expose it to a network.
 - **Single user:** the app is designed to run locally for one person.
 
@@ -416,6 +431,8 @@ The frontend type-checks and builds with `npm run build`.
 - **LoRA**: Hu et al., ICLR 2022.
 - **Merging:** model soups (Wortsman et al., 2022), task arithmetic (Ilharco et al., 2023), TIES-Merging (Yadav et al., 2023), DARE (Yu et al., 2023).
 - **Pruning scores** (`wanda`): Sun et al., *A Simple and Effective Pruning Approach for LLMs*, 2023.
+- **Prompt inversion (GCG):** Zou et al., *Universal and Transferable Adversarial Attacks on Aligned Language Models*, 2023.
+- **Directional ablation (abliteration):** Arditi et al., *Refusal in Language Models Is Mediated by a Single Direction*, 2024.
 
 ---
 

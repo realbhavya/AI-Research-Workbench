@@ -10,7 +10,7 @@ its strength blends from the original (0) to the replacement (1). Code parts car
 Only torch is imported here: exported packages ship a copy of this file.
 """
 import copy
-from typing import Any, Dict, List, NamedTuple, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,30 +25,45 @@ ACTIVATIONS = {"gelu": F.gelu, "relu": F.relu, "silu": F.silu, "tanh": torch.tan
 class Block(NamedTuple):
     name: str
     module: nn.Module
-    proj_name: str
-    proj: nn.Module
+    proj_name: Optional[str]
+    proj: Optional[nn.Module]
     heads: int
-    attention: nn.Module
+    attention: Optional[nn.Module]
+
+
+def _text_config(model: nn.Module) -> Any:
+    cfg = getattr(model, "config", None)
+    return getattr(cfg, "text_config", None) or cfg
 
 
 def find_blocks(model: nn.Module) -> List[Block]:
-    """The repeated attention blocks of GPT-2, Llama, GPT-NeoX, OPT and models built like them."""
-    cfg = getattr(model, "config", None)
+    """The repeated blocks of GPT-2, Llama, GPT-NeoX, OPT, and hybrid/VLM stacks (e.g. Qwen3.5, Gemma3)."""
+    cfg = _text_config(model)
     heads = getattr(cfg, "num_attention_heads", None) or getattr(cfg, "n_head", None)
     best: List[Block] = []
     for name, stack in model.named_modules():
         if not heads or not isinstance(stack, nn.ModuleList) or len(stack) <= len(best):
             continue
+        if "vision" in name.lower() or "visual" in name.lower():
+            continue
         found = []
+        attn_count = 0
         for i, block in enumerate(stack):
+            matched = False
             for attn_name in ATTENTION:
                 attn = getattr(block, attn_name, None)
                 proj_name = next((p for p in OUTPUT_PROJECTION if isinstance(getattr(attn, p, None), nn.Module)), None)
                 if proj_name:
                     found.append(Block(f"{name}.{i}", block, f"{name}.{i}.{attn_name}.{proj_name}",
                                        getattr(attn, proj_name), int(heads), attn))
+                    attn_count += 1
+                    matched = True
                     break
-        if len(found) == len(stack):
+            if not matched:
+                alt = getattr(block, "linear_attn", None) or getattr(block, "mixer", None) or getattr(block, "ssm", None)
+                if isinstance(alt, nn.Module) or isinstance(getattr(block, "mlp", None), nn.Module):
+                    found.append(Block(f"{name}.{i}", block, None, None, 0, alt if isinstance(alt, nn.Module) else None))
+        if attn_count > 0 and len(found) == len(stack):
             best = found
     if not best:
         raise ValueError("Heads and blocks are only available for Transformer language models.")
@@ -69,18 +84,19 @@ def set_layout(model: nn.Module, order: List[int]) -> None:
         for module in block.modules():
             if hasattr(module, "layer_idx"):
                 module.layer_idx = n
-    types = getattr(model.config, "layer_types", None)
-    model.config.num_hidden_layers = len(new)
+    cfg = _text_config(model)
+    types = getattr(cfg, "layer_types", None)
+    cfg.num_hidden_layers = len(new)
     if types:
-        model.config.layer_types = [types[i] for i in order]
+        cfg.layer_types = [types[i] for i in order]
 
 
 def context_length(model: nn.Module) -> int:
-    return int(getattr(model.config, "max_position_embeddings", None) or 1_000_000)
+    return int(getattr(_text_config(model), "max_position_embeddings", None) or 1_000_000)
 
 
 def sizes(model: nn.Module) -> Dict[str, int]:
-    cfg = model.config
+    cfg = _text_config(model)
     mlp = getattr(cfg, "intermediate_size", None) or getattr(cfg, "n_inner", None) or 4 * cfg.hidden_size
     return {"context": context_length(model), "hidden": int(cfg.hidden_size),
             "heads": int(cfg.num_attention_heads), "mlp": int(mlp), "vocab": int(cfg.vocab_size)}
@@ -95,36 +111,37 @@ def resize(model: nn.Module, op: Dict[str, Any]) -> None:
     changes; the result needs retraining either way.
     """
     cfg = copy.deepcopy(model.config)
+    tcfg = getattr(cfg, "text_config", None) or cfg
     if "context" in op:
-        cfg.max_position_embeddings = op["context"]
-    hidden = op.get("hidden", cfg.hidden_size)
-    heads = op.get("heads", cfg.num_attention_heads)
+        tcfg.max_position_embeddings = op["context"]
+    hidden = op.get("hidden", tcfg.hidden_size)
+    heads = op.get("heads", tcfg.num_attention_heads)
     if "hidden" in op or "heads" in op:
-        if "mlp" not in op and getattr(cfg, "intermediate_size", None):
-            cfg.intermediate_size = max(1, round(cfg.intermediate_size * hidden / cfg.hidden_size))
-        cfg.hidden_size, cfg.num_attention_heads = hidden, heads
-        if getattr(cfg, "head_dim", None):
-            cfg.head_dim = hidden // heads
-        groups = getattr(cfg, "num_key_value_heads", None)
+        if "mlp" not in op and getattr(tcfg, "intermediate_size", None):
+            tcfg.intermediate_size = max(1, round(tcfg.intermediate_size * hidden / tcfg.hidden_size))
+        tcfg.hidden_size, tcfg.num_attention_heads = hidden, heads
+        if getattr(tcfg, "head_dim", None):
+            tcfg.head_dim = hidden // heads
+        groups = getattr(tcfg, "num_key_value_heads", None)
         if groups:
-            cfg.num_key_value_heads = next(g for g in range(min(groups, heads), 0, -1) if heads % g == 0)
+            tcfg.num_key_value_heads = next(g for g in range(min(groups, heads), 0, -1) if heads % g == 0)
     if "mlp" in op:
-        setattr(cfg, "intermediate_size" if getattr(cfg, "intermediate_size", None) else "n_inner", op["mlp"])
+        setattr(tcfg, "intermediate_size" if getattr(tcfg, "intermediate_size", None) else "n_inner", op["mlp"])
     if "vocab" in op:
-        cfg.vocab_size = op["vocab"]
+        tcfg.vocab_size = op["vocab"]
 
     old = next(model.parameters())
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         new = type(model)(cfg)
     state = new.state_dict()
+    words = _text_config(model).vocab_size
     for name, value in model.state_dict().items():
         if name in state:
             fits = tuple(slice(0, min(a, b)) for a, b in zip(value.shape, state[name].shape))
             state[name][fits] = value[fits].to(state[name])
             # A new word starts as the average word. Left random, it can outscore every real
             # one (GPT-2 then says nothing else).
-            words = model.config.vocab_size
             if value.ndim == 2 and value.shape[0] == words < state[name].shape[0] and value.shape[1] == state[name].shape[1]:
                 state[name][words:] = value.float().mean(0).to(state[name])
     new.load_state_dict(state)
@@ -135,7 +152,11 @@ def resize(model: nn.Module, op: Dict[str, Any]) -> None:
 
 
 def head_width(block: Block) -> int:
+    if block.proj is None or block.heads <= 0:
+        raise ValueError(f"Block '{block.name}' does not expose standard attention heads.")
     w = block.proj.weight
+    if hasattr(w, "quant_state"):
+        return int(block.proj.in_features) // block.heads
     inputs = w.shape[0] if block.proj.__class__.__name__ == "Conv1D" else w.shape[1]
     return inputs // block.heads
 
@@ -192,11 +213,11 @@ def install(
     handles = []
     for key, edit in edits.items():
         block = blocks[int(key)]
-        if edit.get("heads"):
+        if edit.get("heads") and block.proj is not None and block.heads > 0:
             handles.append(block.proj.register_forward_pre_hook(scale_heads(head_width(block), edit["heads"])))
         if edit.get("skip"):
             handles.append(block.module.register_forward_hook(skip_block, with_kwargs=True))
-        if edit.get("attn_off"):
+        if edit.get("attn_off") and block.attention is not None:
             handles.append(block.attention.register_forward_hook(_silence))
         if edit.get("mlp_off"):
             handles.append(mlp_of(block).register_forward_hook(_silence))
@@ -297,7 +318,8 @@ def _lora_targets(blocks: List[Block]) -> List[Tuple[str, nn.Module]]:
     changes size, so widening or adding heads later doesn't break a trained add-on."""
     targets = []
     for i, block in enumerate(blocks):
-        targets.append((f"{i}_attn", block.proj))
+        if block.proj is not None:
+            targets.append((f"{i}_attn", block.proj))
         if isinstance(getattr(block.module, "mlp", None), nn.Module):
             targets.append((f"{i}_mlp", block.module.mlp))
     return targets
@@ -305,7 +327,9 @@ def _lora_targets(blocks: List[Block]) -> List[Tuple[str, nn.Module]]:
 
 def _add_on(pair: nn.Module, strength: float):
     def _hook(_mod: nn.Module, inp: Any, out: torch.Tensor) -> torch.Tensor:
-        return out + strength * pair(inp[0])
+        w = pair[0].weight
+        delta = pair(inp[0].to(device=w.device, dtype=w.dtype))
+        return out + strength * delta.to(device=out.device, dtype=out.dtype)
 
     return _hook
 
@@ -360,21 +384,29 @@ class Recurrent(nn.Module):
 ADDITIONS = {"block": 1.0, "head": 1.0, "adapter": 1.0, "lstm": 0.0, "gru": 0.0, "code": 0.0, "replace": 0.0}
 
 
+def _float_ref(module: nn.Module) -> Tuple[torch.device, torch.dtype]:
+    for p in module.parameters():
+        if p.is_floating_point():
+            return p.device, p.dtype
+    return torch.device("cpu"), torch.float32
+
+
 def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
     """A new part for `model` (pass the untouched model), the same every time for the same spec."""
     kind = spec["type"]
     blocks = find_blocks(model)
-    width = model.config.hidden_size
+    width = _text_config(model).hidden_size
     if kind == "lora":
-        sizes = {
-            name: (head_width(blocks[int(name.split("_")[0])]) * blocks[0].heads if name.endswith("attn") else width, width)
-            for name, _ in _lora_targets(blocks)
-        }
+        sizes = {}
+        for name, _ in _lora_targets(blocks):
+            b = blocks[int(name.split("_")[0])]
+            sizes[name] = (head_width(b) * b.heads if name.endswith("attn") else width, width)
+        dev, _ = _float_ref(model)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(spec["seed"])
-            return Lora(sizes).to(blocks[0].proj.weight.device, blocks[0].proj.weight.dtype).eval()
+            return Lora(sizes).to(dev, torch.float32).eval()
     block = blocks[spec["block"]]
-    weight = block.proj.weight
+    dev, dt = _float_ref(block.module)
     if kind == "block":
         part = copy.deepcopy(block.module)
         mlp = getattr(part, "mlp", None)
@@ -382,13 +414,14 @@ def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
         if last is None:
             raise ValueError("Copying a block isn't supported for this model family.")
         _zero(last)
-        _zero(part.get_submodule(block.proj_name[len(block.name) + 1:]))
+        if block.proj_name:
+            _zero(part.get_submodule(block.proj_name[len(block.name) + 1:]))
         return part.eval()
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(spec["seed"])
         if kind == "head":
-            if not hasattr(block.attention, "c_attn"):
+            if block.heads <= 0 or not hasattr(block.attention, "c_attn"):
                 raise ValueError("Adding an attention head is only supported for GPT-2 style models.")
             part = ExtraHead(width, width // block.heads)
             _zero(part.out)
@@ -410,7 +443,7 @@ def build(model: nn.Module, spec: Dict[str, Any]) -> nn.Module:
             part = load_code(spec, width)
         else:
             raise ValueError(f"Unknown part '{kind}'. Choose from {', '.join(ADDITIONS)}.")
-    return part.to(weight.device, weight.dtype).eval()
+    return part.to(dev, dt).eval()
 
 
 def _zero(layer: nn.Module) -> None:
@@ -467,17 +500,30 @@ def _mlp_size(model: nn.Module, block: Block) -> int:
         down = model.get_submodule(mlp_layers(model, block)[1])
     except ValueError:
         return 0
+    if hasattr(down, "in_features"):
+        return int(down.in_features)
     return down.weight.shape[0 if down.__class__.__name__ == "Conv1D" else 1]
 
 
+def _input_device(model: nn.Module) -> torch.device:
+    embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if embed is not None and hasattr(embed, "weight"):
+        return embed.weight.device
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
 def _encode(session: Any, prompt: str, tokenizer: Any = None, model: nn.Module = None) -> torch.Tensor:
+    target_model = model or session.active_model
     ids = (tokenizer or session.tokenizer)(prompt, return_tensors="pt")["input_ids"]
     if ids.shape[1] == 0:
         raise ValueError("Type a prompt first.")
-    limit = min(MAX_TOKENS, context_length(model or session.active_model))
+    limit = min(MAX_TOKENS, context_length(target_model))
     if ids.shape[1] > limit:
         raise ValueError(f"The prompt is {ids.shape[1]} tokens long; the limit is {limit}.")
-    return ids.to(session.device)
+    return ids.to(_input_device(target_model))
 
 
 @torch.no_grad()
@@ -490,9 +536,9 @@ def compare(session: Any, prompt: str, max_new_tokens: int = 20) -> Dict[str, An
     tok = session.tokenizer
     result: Dict[str, Any] = {}
     probs = {}
-    # the original only knows its own words and its own context length
-    for label, model, reader in (("before", session.base_model.to(session.device), session.base_tokenizer),
-                                 ("after", session.active_model, tok)):
+    shared = session.base_model is session.active_model
+
+    def _run(label: str, model: nn.Module, reader: Any) -> None:
         ids = _encode(session, prompt, reader, model)
         room = min(max_new_tokens, context_length(model) - ids.shape[1])
         result[label] = ""
@@ -501,7 +547,22 @@ def compare(session: Any, prompt: str, max_new_tokens: int = 20) -> Dict[str, An
                 gen = model.generate(ids, max_new_tokens=room, do_sample=False, pad_token_id=tok.pad_token_id)
             result[label] = tok.decode(gen[0, ids.shape[1]:], skip_special_tokens=True)
         probs[label] = _next_probs(model, ids)
-    session.base_model.to("cpu")
+
+    if shared:
+        session._clear_hooks()
+        try:
+            _run("before", session.active_model, session.base_tokenizer)
+        finally:
+            session._install_hooks()
+        _run("after", session.active_model, tok)
+    else:
+        # the original only knows its own words and its own context length
+        try:
+            _run("before", session.base_model.to(session.device), session.base_tokenizer)
+            _run("after", session.active_model, tok)
+        finally:
+            session.base_model.to("cpu")
+
     size = max(len(p) for p in probs.values())
     probs = {k: F.pad(p, (0, size - len(p))) for k, p in probs.items()}
     top = torch.cat([probs[k].topk(5).indices for k in ("before", "after")]).tolist()
@@ -538,11 +599,14 @@ def scan(session: Any, prompt: str, answer: str = "") -> Dict[str, Any]:
 
     heads, skips = [], []
     for block in blocks:
-        width = head_width(block)
-        heads.append([
-            drop(block.proj.register_forward_pre_hook(scale_heads(width, {str(h): 0.0})))
-            for h in range(block.heads)
-        ])
+        if block.proj is not None and block.heads > 0:
+            width = head_width(block)
+            heads.append([
+                drop(block.proj.register_forward_pre_hook(scale_heads(width, {str(h): 0.0})))
+                for h in range(block.heads)
+            ])
+        else:
+            heads.append([])
         skips.append(drop(block.module.register_forward_hook(skip_block, with_kwargs=True)))
     return {"token": session.tokenizer.decode([target]), "prob": round(float(base[target]), 6),
             "heads": heads, "blocks": skips}
