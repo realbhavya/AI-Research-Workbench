@@ -1,6 +1,7 @@
 import copy
 import gc
 import re
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,6 +60,14 @@ def get_canonical_weight(mod: nn.Module) -> torch.Tensor:
             import bitsandbytes.functional as bnb_F
 
             return bnb_F.dequantize_4bit(mod.weight.data, mod.weight.quant_state).detach()
+        state = getattr(mod, "state", None)
+        cb = getattr(state, "CB", None) if state is not None else None
+        scb = getattr(state, "SCB", None) if state is not None else None
+        if cb is not None and scb is not None:
+            return cb.detach().float() * scb.detach().to(cb.device, torch.float32).unsqueeze(1) / 127.0
+        scb = getattr(mod.weight, "SCB", None)
+        if scb is not None and mod.weight.dtype == torch.int8:
+            return mod.weight.detach().float() * scb.detach().to(mod.weight.device, torch.float32).unsqueeze(1) / 127.0
         return mod.weight.detach().float()
     if isinstance(mod, nn.Linear):
         return mod.weight.detach()
@@ -69,9 +78,106 @@ def get_canonical_weight(mod: nn.Module) -> torch.Tensor:
     raise TypeError(f"Unsupported module type: {type(mod)}")
 
 
+def write_quantized_linear(mod: nn.Module, w_canon_fp32: torch.Tensor) -> None:
+    """Re-packs an FP32 canonical (out, in) weight matrix into a Linear4bit or Linear8bitLt module."""
+    import bitsandbytes as bnb
+
+    w = mod.weight
+    dev = w.device
+    if hasattr(w, "quant_state") and w.quant_state is not None:  # Linear4bit
+        qs = w.quant_state
+        orig_dt = qs.dtype if getattr(qs, "dtype", None) is not None else torch.bfloat16
+        mod.weight = bnb.nn.Params4bit(
+            w_canon_fp32.to(orig_dt).cpu(),
+            requires_grad=False,
+            compress_statistics=bool(getattr(qs, "nested", True)),
+            quant_type=getattr(qs, "quant_type", "nf4"),
+        ).to(dev)
+    else:  # Linear8bitLt
+        has_fp16 = bool(getattr(w, "has_fp16_weights", False))
+        # Reset cached CB/SCB before assigning the new Int8Params so .to(dev) populates fresh scales.
+        if hasattr(mod, "init_8bit_state"):
+            mod.init_8bit_state()
+        mod.weight = bnb.nn.Int8Params(
+            w_canon_fp32.to(torch.float16).cpu(),
+            requires_grad=False,
+            has_fp16_weights=has_fp16,
+        ).to(dev)
+        if hasattr(mod, "state"):
+            mod.state.CB = None
+            mod.state.SCB = None
+    mod.out_features, mod.in_features = int(w_canon_fp32.shape[0]), int(w_canon_fp32.shape[1])
+
+
+def _quantize_linear_layers_inplace(model: nn.Module, quantization: str, device: str) -> None:
+    """Quantizes nn.Linear layers (except embeddings/lm_head) on CPU and moves them to CUDA."""
+    import bitsandbytes as bnb
+
+    if quantization not in ("int4", "int8"):
+        raise ValueError(f"Unsupported quantization '{quantization}'.")
+    compute_dt = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    emb_w = getattr(emb, "weight", None)
+    skip_ids = set()
+    if emb_w is not None:
+        skip_ids.add(id(emb_w))
+    for name, mod in list(model.named_modules()):
+        if not name or not isinstance(mod, nn.Linear) or kinds.is_quantized_linear(mod):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf == "lm_head" or id(mod.weight) in skip_ids:
+            continue
+        has_bias = mod.bias is not None
+        if quantization == "int4":
+            qmod: nn.Module = bnb.nn.Linear4bit(
+                mod.in_features, mod.out_features, bias=has_bias,
+                compute_dtype=compute_dt, compress_statistics=True, quant_type="nf4",
+            )
+            qmod.weight = bnb.nn.Params4bit(
+                mod.weight.data.to(compute_dt).cpu(),
+                requires_grad=False, compress_statistics=True, quant_type="nf4",
+            )
+        else:
+            qmod = bnb.nn.Linear8bitLt(
+                mod.in_features, mod.out_features, bias=has_bias, has_fp16_weights=False,
+            )
+            qmod.weight = bnb.nn.Int8Params(
+                mod.weight.data.to(torch.float16).cpu(),
+                requires_grad=False, has_fp16_weights=False,
+            )
+        if has_bias:
+            qmod.bias = nn.Parameter(mod.bias.data.to(compute_dt).cpu(), requires_grad=False)
+        qmod = qmod.to(device)
+        parent_name, _, attr = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, attr, qmod)
+        del mod
+    # Move remaining non-quantized params/buffers (embeddings, norms, lm_head) to target device.
+    for p_name, p in list(model.named_parameters(recurse=True, remove_duplicate=False)):
+        if p.device.type != "cuda" and not hasattr(p, "quant_state") and p.dtype != torch.int8:
+            mod_name, _, attr = p_name.rpartition(".")
+            owner = model.get_submodule(mod_name) if mod_name else model
+            owner._parameters[attr] = nn.Parameter(p.data.to(device=device, dtype=compute_dt if p.is_floating_point() else p.dtype), requires_grad=False)
+    if getattr(getattr(model, "config", None), "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+        model.tie_weights()
+    for b_name, b in list(model.named_buffers(recurse=True)):
+        if b.device.type != "cuda":
+            mod_name, _, attr = b_name.rpartition(".")
+            owner = model.get_submodule(mod_name) if mod_name else model
+            owner._buffers[attr] = b.to(device=device)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def set_canonical_weight_value(
     mod: nn.Module, out_idx: int, in_idx: int, value: float
 ) -> None:
+    if kinds.is_quantized_linear(mod):
+        w = get_canonical_weight(mod).float()
+        w[out_idx, in_idx] = value
+        write_quantized_linear(mod, w)
+        return
     if isinstance(mod, nn.Linear):
         mod.weight.data[out_idx, in_idx] = value
     elif is_conv1d(mod):
@@ -168,7 +274,9 @@ def quantize_weight_sim(w: torch.Tensor, precision: str) -> Tuple[torch.Tensor, 
 
 
 def _set_canonical_weight_tensor(mod: nn.Module, w_canon: torch.Tensor) -> None:
-    if isinstance(mod, nn.Linear):
+    if kinds.is_quantized_linear(mod):
+        write_quantized_linear(mod, w_canon.float())
+    elif isinstance(mod, nn.Linear):
         mod.weight.data.copy_(w_canon.to(device=mod.weight.device, dtype=mod.weight.dtype))
     elif is_conv1d(mod):
         mod.weight.data.copy_(w_canon.T.to(device=mod.weight.device, dtype=mod.weight.dtype))
@@ -363,6 +471,8 @@ class ModelSession:
         self.teacher_checks: List[Any] = []             # what the check sentences gave before that run
         # Held-out sentences every measurement of an LLM uses; never trained on (see facts.CHECKS).
         self.check_prompts: List[str] = list(facts.CHECKS)
+        self._last_used: float = time.monotonic()
+        self._offloaded_to_cpu: bool = False
         loaded_model, self.meta = self._load_base_model()
         self.is_quantized = self.quantization in ("int4", "int8") or any(
             kinds.is_quantized_linear(m) for m in loaded_model.modules()
@@ -376,6 +486,11 @@ class ModelSession:
         else:
             self.base_model = loaded_model.to("cpu").eval()
             self.active_model = copy.deepcopy(self.base_model).to(self.device).eval()
+
+        try:
+            self._base_block_count = len(llm.find_blocks(self.active_model))
+        except Exception:
+            self._base_block_count = 0
 
         if self.quantization == "auto":
             self.quantization = self._resolved_precision().lower()
@@ -505,7 +620,7 @@ class ModelSession:
             tok_kwargs["gguf_file"] = resolved_gguf
             model_kwargs["gguf_file"] = resolved_gguf
 
-        if self.quantization in ("int4", "int8"):
+        if self.quantization in ("int4", "int8") and not resolved_gguf:
             if self.device != "cuda" or not torch.cuda.is_available():
                 raise ValueError("4-bit/8-bit quantization requires CUDA.")
             from transformers import BitsAndBytesConfig
@@ -521,6 +636,12 @@ class ModelSession:
             else:
                 model_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
             model_kwargs["device_map"] = "auto" if self.device_map == "auto" else {"": 0}
+        elif self.quantization in ("int4", "int8") and resolved_gguf:
+            if self.device != "cuda" or not torch.cuda.is_available():
+                raise ValueError("4-bit/8-bit quantization requires CUDA.")
+            # Load GGUF on CPU first, then quantize Linear layers in-place before moving to CUDA.
+            if torch.cuda.is_bf16_supported():
+                model_kwargs["dtype"] = torch.bfloat16
         else:
             # Halve VRAM and CPU base_model RAM on BF16-capable CUDA GPUs (fits 1.5B-2B models on 6 GB VRAM).
             use_bf16 = (
@@ -529,8 +650,39 @@ class ModelSession:
             )
             if use_bf16 and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
                 model_kwargs["dtype"] = torch.bfloat16
-            if self.device_map == "auto":
+            if self.device_map == "auto" and not resolved_gguf:
                 model_kwargs["device_map"] = "auto"
+
+        if resolved_gguf:
+            from app.engine.gguf_qwen35 import load_qwen35_gguf, peek_gguf_arch
+
+            gguf_arch = peek_gguf_arch(resolved_repo, resolved_gguf, self.local_files_only)
+            if gguf_arch == "qwen35":
+                dt = model_kwargs.get("dtype", torch.float32)
+                model, tok = load_qwen35_gguf(
+                    resolved_repo, resolved_gguf, local_files_only=self.local_files_only, dtype=dt
+                )
+                want_q = self.quantization if self.quantization in ("int4", "int8") else None
+                if want_q is None and self.quantization == "auto" and self.device == "cuda" and torch.cuda.is_available():
+                    est_bytes = sum(p.numel() for p in model.parameters()) * (2 if dt == torch.bfloat16 else 4)
+                    if est_bytes > 0.60 * torch.cuda.mem_get_info()[0]:
+                        want_q = "int4"
+                        self.quantization = "int4"
+                if want_q in ("int4", "int8"):
+                    _quantize_linear_layers_inplace(model, want_q, "cuda:0")
+                self.tokenizer = self.base_tokenizer = tok
+                meta: Dict[str, Any] = {
+                    "task": "causal_lm",
+                    "arch_family": "hf_qwen3_5",
+                    "default_prompt": "The capital of France is",
+                    "vocab_size": int(getattr(model.config, "vocab_size", 0)),
+                    "quantization": self.quantization,
+                    "device_map": self.device_map,
+                    "gguf_file": resolved_gguf,
+                }
+                if self.subfolder:
+                    meta["subfolder"] = self.subfolder
+                return model, meta
 
         try:
             try:
@@ -562,9 +714,18 @@ class ModelSession:
             if resolved_gguf:
                 raise ValueError(
                     f"Could not load GGUF '{resolved_gguf}' from '{resolved_repo}': {msg}. "
-                    "Supported GGUF architectures include llama, qwen2, qwen3, gemma2, gemma3, mistral, phi3, gpt2, falcon, starcoder2, and stablelm."
+                    "Supported GGUF architectures include llama, qwen2, qwen3, qwen35, gemma2, gemma3, mistral, phi3, gpt2, falcon, starcoder2, and stablelm."
                 ) from exc
             raise
+        if resolved_gguf and self.device == "cuda" and torch.cuda.is_available():
+            want_q = self.quantization if self.quantization in ("int4", "int8") else None
+            if want_q is None and self.quantization == "auto":
+                est_bytes = sum(p.numel() for p in model.parameters()) * 2
+                if est_bytes > 0.60 * torch.cuda.mem_get_info()[0]:
+                    want_q = "int4"
+                    self.quantization = "int4"
+            if want_q in ("int4", "int8"):
+                _quantize_linear_layers_inplace(model, want_q, "cuda:0")
         self.tokenizer = self.base_tokenizer = tok
         text_cfg = getattr(model.config, "text_config", None) or model.config
         arch = getattr(text_cfg, "model_type", None) or getattr(model.config, "model_type", "causal_lm")
@@ -608,17 +769,16 @@ class ModelSession:
                 has_heads = any(b.proj is not None and b.heads > 0 for b in blks)
             except Exception:
                 pass
-        writable = not self.is_quantized
         return {
             "infer": True,
             "blocks": has_blocks,
             "head_surgery": has_heads,
-            "weight_edit": writable,
-            "fact_edit": is_lm and has_blocks and writable and not self.is_offloaded,
+            "weight_edit": True,
+            "fact_edit": is_lm and has_blocks and not self.is_offloaded,
             "lora_teach": is_lm and has_blocks,
             "find_input": is_lm and hasattr(self.active_model, "get_input_embeddings") and self.active_model.get_input_embeddings() is not None,
             "tracer": True,
-            "code_editor": not is_lm and writable,
+            "code_editor": not is_lm and not self.is_quantized,
         }
 
     def _require_writable(self, action: str) -> None:
@@ -682,10 +842,12 @@ class ModelSession:
     def _plain(self, model: nn.Module, name: str) -> bool:
         return kinds.is_plain(get_module(model, name))
 
-    def _require_linear(self, layer: str, action: str) -> None:
-        if layer in self.layer_names and not self._plain(self.active_model, layer):
-            kind = get_module(self.active_model, layer).__class__.__name__
-            raise ValueError(f"{action} only works on Linear layers; '{layer}' is a {kind}.")
+    def _require_linear(self, layer: str, action: str, allow_quantized: bool = False) -> None:
+        if layer in self.layer_names:
+            mod = get_module(self.active_model, layer)
+            if not (kinds.is_plain(mod) or (allow_quantized and kinds.is_quantized_linear(mod))):
+                kind = mod.__class__.__name__
+                raise ValueError(f"{action} only works on Linear layers; '{layer}' is a {kind}.")
 
     def _infer_paired_layers(self) -> Dict[str, str]:
         """Infers valid downstream layers for paired physical_slice operations."""
@@ -880,12 +1042,15 @@ class ModelSession:
     def edit_parameter(
         self, layer: str, param: str, index: List[int], value: float
     ) -> Dict[str, Any]:
-        self._require_writable("Editing a single weight")
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
-        self._require_linear(layer, "Editing a single weight")
+        self._require_linear(layer, "Editing a single weight", allow_quantized=True)
         mod = get_module(self.active_model, layer)
         in_d, out_d = get_layer_dims(mod)
+        q_note = (
+            "Quantized layer was dequantized, edited, and re-quantized (in-place; slight rounding error possible)."
+            if kinds.is_quantized_linear(mod) else None
+        )
 
         if param == "weight":
             if len(index) != 2:
@@ -901,13 +1066,16 @@ class ModelSession:
             self.script_lines.append(
                 f"session.edit_parameter({layer!r}, 'weight', [{o}, {i}], {float(value)!r})"
             )
-            return {
+            res = {
                 "layer": layer,
                 "param": "weight",
                 "index": [o, i],
                 "old_value": round(old_val, 6),
                 "new_value": round(float(value), 6),
             }
+            if q_note:
+                res["quantized_note"] = q_note
+            return res
 
         if param == "bias":
             if getattr(mod, "bias", None) is None:
@@ -937,7 +1105,7 @@ class ModelSession:
     ) -> Dict[str, Any]:
         if layer not in self.layer_names:
             raise KeyError(f"Layer '{layer}' not found.")
-        self._require_linear(layer, "Changing one connection")
+        self._require_linear(layer, "Changing one connection", allow_quantized=True)
         mod = get_module(self.active_model, layer)
         in_d, out_d = get_layer_dims(mod)
         if not (0 <= out_idx < out_d and 0 <= in_idx < in_d):
@@ -978,7 +1146,7 @@ class ModelSession:
         self.script_lines.append(
             f"session.edit_edge({layer!r}, {out_idx}, {in_idx}, {mode!r})"
         )
-        return {
+        res = {
             "layer": layer,
             "out_idx": out_idx,
             "in_idx": in_idx,
@@ -986,6 +1154,9 @@ class ModelSession:
             "old_value": round(old_val, 6),
             "new_value": round(new_val, 6),
         }
+        if kinds.is_quantized_linear(mod):
+            res["quantized_note"] = "Quantized layer was dequantized, edited, and re-quantized (in-place)."
+        return res
 
     def add_skip_connection(
         self,
@@ -1220,14 +1391,15 @@ class ModelSession:
 
     def set_layout(self, order: List[int]) -> Dict[str, Any]:
         """Moves, copies and deletes whole blocks: position n gets the block now at order[n]."""
-        self._require_writable("Moving or deleting blocks")
         blocks = llm.find_blocks(self.active_model)
         order = [int(i) for i in order]
         if not order or any(not 0 <= i < len(blocks) for i in order):
             raise ValueError(f"Block numbers go from 0 to {len(blocks) - 1}, and at least one block must remain.")
         if order == list(range(len(blocks))):
             raise ValueError("That is the order the blocks are already in.")
-        most = 2 * len(llm.find_blocks(self.base_model))
+        if self.is_quantized and len(order) != len(set(order)):
+            raise ValueError("Duplicating blocks is not supported on 4-bit/8-bit quantized models; reordering and deleting blocks work.")
+        most = 2 * (self._base_block_count or len(llm.find_blocks(self.base_model)))
         if len(order) > most:
             raise ValueError(f"This model can have at most {most} blocks (twice the original).")
         prefix = blocks[0].name.rsplit(".", 1)[0] + "."
@@ -1397,19 +1569,21 @@ class ModelSession:
 
     def widen_mlp(self, block: int, count: int = 16) -> Dict[str, Any]:
         """Adds neurons inside a block's MLP without changing what the model says."""
-        self._require_writable("Widening the MLP")
         blocks = llm.find_blocks(self.active_model)
         if not 0 <= block < len(blocks):
             raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
         if not 1 <= count <= 256:
             raise ValueError("Add between 1 and 256 neurons at a time.")
         ups, down = llm.mlp_layers(self.active_model, blocks[block])
+        if any(n.endswith(".gate_up_proj") for n in ups):
+            raise ValueError("Widening fused gate_up_proj MLPs is not supported yet.")
         for name in ups + [down]:
             if name in self.precision_map:
                 raise ValueError(f"Set '{name}' back to FP32 first.")
             if name in self.links or any(name in (c["source_layer"], c["target_layer"]) for c in self.extra_connections):
                 raise ValueError(f"Remove the arrow controls and skip wires on '{name}' first.")
-        original = get_layer_dims(get_module(self.reference_model(), down))[0]
+        ref_model = self.active_model if self.is_quantized else self.reference_model()
+        original = get_layer_dims(get_module(ref_model, down))[0]
         if get_layer_dims(get_module(self.active_model, down))[0] + count > 2 * original:
             raise ValueError(f"An MLP can be at most twice its original {original} neurons.")
         self._clear_hooks()
@@ -1429,21 +1603,24 @@ class ModelSession:
         return {"block": block, "added": count}
 
     def change_fact(self, prompt: str, answer: str, block: Optional[int] = None, subject: Optional[str] = None,
-                    rewordings: Optional[List[str]] = None, train_on: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Edits one MLP layer so `prompt` is answered with `answer`. Undoable, saved in branches."""
-        self._require_writable("Fact editing")
+                    rewordings: Optional[List[str]] = None, train_on: Optional[List[str]] = None,
+                    spread_layers: int = 1) -> Dict[str, Any]:
+        """Edits one or more MLP layers so `prompt` is answered with `answer`. Undoable on FP/BF16, saved in branches."""
         blocks = llm.find_blocks(self.active_model)
         if block is None:  # with a subject, a later block's attention must carry the change to the answer
             block = (len(blocks) - 1) // 2 if subject and subject.strip() else len(blocks) // 2
         if 0 <= block < len(blocks):
-            down = llm.mlp_layers(self.active_model, blocks[block])[1]
-            if down in self.precision_map:
-                raise ValueError(f"Set '{down}' back to FP32 first.")
+            lo = max(0, block - max(1, int(spread_layers)) + 1)
+            for b in range(lo, block + 1):
+                down = llm.mlp_layers(self.active_model, blocks[b])[1]
+                if down in self.precision_map:
+                    raise ValueError(f"Set '{down}' back to FP32 first.")
         result = facts.change(self.active_model, self.tokenizer, self.device, prompt, answer, block,
                               subject=subject, rewordings=rewordings or [], checks=self.check_prompts,
-                              train_on=train_on or [])
+                              train_on=train_on or [], spread_layers=spread_layers)
         extra = ((f", subject={subject!r}" if subject else "") + (f", rewordings={list(rewordings)!r}" if rewordings else "")
-                 + (f", train_on={list(train_on)!r}" if train_on else ""))
+                 + (f", train_on={list(train_on)!r}" if train_on else "")
+                 + (f", spread_layers={int(spread_layers)}" if int(spread_layers) > 1 else ""))
         self.script_lines.append(f"session.change_fact({prompt!r}, {answer!r}, block={result['block']}{extra})")
         return result
 
@@ -2328,11 +2505,14 @@ class SessionRegistry:
         name_src = Path(model_key).stem if model_key.lower().endswith(".gguf") else model_key
         cleaned = re.sub(r"[^a-zA-Z0-9_-]", "_", name_src).lstrip("_-")[:64] or "model"
         resolved_id = model_id or cleaned
+        resolved_dev = _auto_device(device)
+        if resolved_dev == "cuda":
+            self.make_gpu_room()
         session = ModelSession(
             model_id=resolved_id,
             model_key=model_key,
             source_type=source_type,
-            device=_auto_device(device),
+            device=resolved_dev,
             store=self.store,
             checkpoint_path=checkpoint_path,
             local_files_only=local_files_only,
@@ -2344,6 +2524,37 @@ class SessionRegistry:
         )
         self.sessions[resolved_id] = session
         return session
+
+    def make_gpu_room(self, min_free_mb: int = 1200, exclude: Optional[str] = None) -> List[str]:
+        """Moves idle non-quantized CUDA models to CPU until at least `min_free_mb` VRAM is free."""
+        if not torch.cuda.is_available():
+            return []
+        offloaded: List[str] = []
+        free_mb = torch.cuda.mem_get_info()[0] / (1024 * 1024)
+        while free_mb < min_free_mb:
+            candidates = [
+                s for s in self.sessions.values()
+                if s.model_id != exclude and s.device == "cuda"
+                and not s.is_quantized and not s.is_offloaded and not s._offloaded_to_cpu
+            ]
+            if not candidates:
+                break
+            victim = min(candidates, key=lambda s: s._last_used)
+            victim.active_model.to("cpu")
+            victim._offloaded_to_cpu = True
+            offloaded.append(victim.model_id)
+            gc.collect()
+            torch.cuda.empty_cache()
+            free_mb = torch.cuda.mem_get_info()[0] / (1024 * 1024)
+        return offloaded
+
+    def ensure_on_device(self, session: ModelSession) -> None:
+        """Marks a session recently used and moves it back to CUDA if it was auto-offloaded."""
+        session._last_used = time.monotonic()
+        if session._offloaded_to_cpu and session.device == "cuda" and torch.cuda.is_available():
+            self.make_gpu_room(exclude=session.model_id)
+            session.active_model.to("cuda")
+            session._offloaded_to_cpu = False
 
     def get(self, model_id: str) -> ModelSession:
         if model_id not in self.sessions:

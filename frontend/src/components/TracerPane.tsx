@@ -1060,6 +1060,43 @@ export const TracerPane: React.FC<Props> = ({
                 </div>
                 {isLM && (
                   <>
+                    <div className="row-wrap" style={{ marginTop: 6, marginBottom: 4 }}>
+                      <select
+                        className="select"
+                        style={{ width: 210 }}
+                        aria-label="Circuit prompt preset"
+                        defaultValue=""
+                        onChange={(e) => {
+                          const presets: Record<string, string[]> = {
+                            capitals: [
+                              "The capital of France is", "The capital of Germany is", "The capital of Japan is", "The capital of Italy is",
+                              "The capital of Spain is", "The capital of Canada is", "The capital of Brazil is", "The capital of Egypt is",
+                            ],
+                            landmarks: [
+                              "The Eiffel Tower is located in the city of", "The Colosseum is located in the city of", "Big Ben is located in the city of", "The Statue of Liberty is located in the city of",
+                              "The Taj Mahal is located in the city of", "The Louvre is located in the city of", "The Acropolis is located in the city of", "The Space Needle is located in the city of",
+                            ],
+                            antonyms: [
+                              "The opposite of hot is", "The opposite of big is", "The opposite of fast is", "The opposite of dark is",
+                              "The opposite of hard is", "The opposite of happy is", "The opposite of old is", "The opposite of open is",
+                            ],
+                            arithmetic: [
+                              "Two plus two equals", "Three plus five equals", "Four plus four equals", "Six plus two equals",
+                              "One plus nine equals", "Five plus four equals", "Seven plus one equals", "Eight plus two equals",
+                            ],
+                          };
+                          const list = presets[e.target.value];
+                          if (list) setCircuitPrompts(list.join("\n"));
+                        }}
+                      >
+                        <option value="">Task prompt preset…</option>
+                        <option value="capitals">Country → Capital (8)</option>
+                        <option value="landmarks">Landmark → City (8)</option>
+                        <option value="antonyms">Opposites (8)</option>
+                        <option value="arithmetic">Arithmetic (8)</option>
+                      </select>
+                      <span className="dim">Pick a preset for multi-prompt held-out scoring.</span>
+                    </div>
                     <label className="field-label">
                       More prompts of the same task, one per line. The circuit is scored over all of them; every 4th is
                       held out to test it on prompts it never saw. One prompt finds what fits that sentence only.

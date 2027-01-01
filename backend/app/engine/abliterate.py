@@ -28,6 +28,7 @@ from app.engine.runtime import (
     get_layer_dims,
     get_module,
     is_conv1d,
+    write_quantized_linear,
 )
 
 # Strictly benign, research-safe starter presets; users may pass any custom prompt lists.
@@ -481,36 +482,12 @@ def _orthogonalize_module(mod: nn.Module, r_unit: torch.Tensor, alpha: float) ->
 
     with torch.no_grad():
         if kinds.is_quantized_linear(mod):
-            import bitsandbytes as bnb
-
-            w = mod.weight
-            dev = w.device
-            if hasattr(w, "quant_state") and w.quant_state is not None:  # Linear4bit
-                qs = w.quant_state
-                w_dq = bnb.functional.dequantize_4bit(w.data, qs).float()
-                orig_dt = qs.dtype if getattr(qs, "dtype", None) is not None else torch.bfloat16
-                r = r_unit.to(device=w_dq.device, dtype=torch.float32)
-                w_new = w_dq - alpha * torch.outer(r, r @ w_dq)
-                mod.weight = bnb.nn.Params4bit(
-                    w_new.to(orig_dt).cpu(),
-                    requires_grad=False,
-                    compress_statistics=bool(getattr(qs, "nested", True)),
-                    quant_type=getattr(qs, "quant_type", "nf4"),
-                ).to(dev)
-                w_chk = bnb.functional.dequantize_4bit(mod.weight.data, mod.weight.quant_state).float()
-                residual = float((r @ w_chk).abs().max().item())
-            else:  # Linear8bitLt
-                w_dq = get_canonical_weight(mod).float().to(r_unit.device)
-                r = r_unit.float()
-                w_new = w_dq - alpha * torch.outer(r, r @ w_dq)
-                has_fp16 = bool(getattr(w, "has_fp16_weights", False))
-                mod.weight = bnb.nn.Int8Params(
-                    w_new.to(torch.float16).cpu(),
-                    requires_grad=False,
-                    has_fp16_weights=has_fp16,
-                ).to(dev)
-                w_chk = get_canonical_weight(mod).float().to(r.device)
-                residual = float((r @ w_chk).abs().max().item())
+            w_dq = get_canonical_weight(mod).float()
+            r = r_unit.to(device=w_dq.device, dtype=torch.float32)
+            w_new = w_dq - alpha * torch.outer(r, r @ w_dq)
+            write_quantized_linear(mod, w_new)
+            w_chk = get_canonical_weight(mod).float().to(r.device)
+            residual = float((r @ w_chk).abs().max().item())
         elif is_conv1d(mod):
             w = mod.weight
             r = r_unit.to(device=w.device, dtype=torch.float32)

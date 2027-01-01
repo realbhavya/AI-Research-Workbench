@@ -453,7 +453,7 @@ def widen_mlp(model_id: str, req: WidenRequest):
 
 @app.post("/models/{model_id}/blocks/fact")
 def change_fact(model_id: str, req: FactRequest):
-    return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block, req.subject, req.rewordings, req.train_on))
+    return _block_change(model_id, req.run_eval, lambda s: s.change_fact(req.prompt, req.answer, req.block, req.subject, req.rewordings, req.train_on, req.spread_layers))
 
 
 @app.post("/models/{model_id}/blocks/teach")
@@ -834,6 +834,10 @@ def _notify_sync(event: dict) -> None:
 # every model's lock, always in the same order, so the two kinds never deadlock.
 _model_locks: dict = defaultdict(anyio.Lock)
 _whole_app = anyio.Lock()
+_gpu_lock = anyio.Lock()
+HEAVY_GPU_RE = re.compile(
+    r"^/models/[^/]+/(blocks/(teach|fact|scan|generate)|trace/(invert|circuit|sae|patch|contrastive)|abliterate/.*|eval|diff)$"
+)
 
 
 def _own_model(path: str):
@@ -853,10 +857,14 @@ async def _gate(request, call_next):
     started = time.perf_counter()
     async with AsyncExitStack() as held:
         own = _own_model(path)
+        if torch.cuda.is_available() and (own is None or HEAVY_GPU_RE.match(path)):
+            await held.enter_async_context(_gpu_lock)
         if own is None:
             await held.enter_async_context(_whole_app)
         for name in [own] if own else sorted(set(registry.sessions) | set(_model_locks)):
             await held.enter_async_context(_model_locks[name])
+        if own and own in registry.sessions:
+            await anyio.to_thread.run_sync(lambda: registry.ensure_on_device(registry.sessions[own]))
         response = await call_next(request)
         data = b"".join([chunk async for chunk in response.body_iterator])
     if not records:
@@ -1055,6 +1063,7 @@ def trace_circuit(model_id: str, req: CircuitDiscoverRequest):
             answer=req.answer,
             ablation=req.ablation,
             prompts=req.prompts,
+            preset=req.preset,
         )
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))

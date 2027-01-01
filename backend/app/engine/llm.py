@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-ATTENTION = ("attn", "self_attn", "attention")
+ATTENTION = ("attn", "self_attn", "self_attention", "attention")
 OUTPUT_PROJECTION = ("c_proj", "o_proj", "out_proj", "dense")
 MAX_TOKENS = 512
 ACTIVATIONS = {"gelu": F.gelu, "relu": F.relu, "silu": F.silu, "tanh": torch.tanh, "none": lambda x: x}
@@ -97,7 +97,8 @@ def context_length(model: nn.Module) -> int:
 
 def sizes(model: nn.Module) -> Dict[str, int]:
     cfg = _text_config(model)
-    mlp = getattr(cfg, "intermediate_size", None) or getattr(cfg, "n_inner", None) or 4 * cfg.hidden_size
+    mlp = (getattr(cfg, "intermediate_size", None) or getattr(cfg, "n_inner", None)
+           or getattr(cfg, "ffn_dim", None) or 4 * cfg.hidden_size)
     return {"context": context_length(model), "hidden": int(cfg.hidden_size),
             "heads": int(cfg.num_attention_heads), "mlp": int(mlp), "vocab": int(cfg.vocab_size)}
 
@@ -457,17 +458,21 @@ def mlp_layers(model: nn.Module, block: Block) -> Tuple[List[str], str]:
     """The layers of a block's MLP: those that widen on the way in, and the one that reads them."""
     names = dict(model.named_modules())
     for ups, down in ((("c_fc",), "c_proj"), (("gate_proj", "up_proj"), "down_proj"), (("up_proj",), "down_proj"),
-                      (("dense_h_to_4h",), "dense_4h_to_h")):
+                      (("gate_up_proj",), "down_proj"), (("dense_h_to_4h",), "dense_4h_to_h")):
         full = [f"{block.name}.mlp.{n}" for n in ups]
         if all(n in names for n in full) and f"{block.name}.mlp.{down}" in names:
             return full, f"{block.name}.mlp.{down}"
+    for ups, down in ((("fc1",), "fc2"),):
+        full = [f"{block.name}.{n}" for n in ups]
+        if all(n in names for n in full) and f"{block.name}.{down}" in names:
+            return full, f"{block.name}.{down}"
     raise ValueError("Widening the MLP isn't supported for this model family.")
 
 
 def describe(session: Any) -> Dict[str, Any]:
     out = []
     model = session.active_model
-    origin = list(range(len(find_blocks(session.base_model))))
+    origin = list(range(getattr(session, "_base_block_count", None) or len(find_blocks(session.base_model))))
     for op in session.slices:
         if op.get("op") == "layout":
             origin = [origin[i] for i in op["order"]]

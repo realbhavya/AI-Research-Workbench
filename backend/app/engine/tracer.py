@@ -93,6 +93,8 @@ def _decode_token_probs(
 def _tokenize_single(session: ModelSession, text: str, dev: torch.device) -> Tuple[torch.Tensor, List[str]]:
     enc = session.tokenizer(text, return_tensors="pt")
     ids = enc["input_ids"].to(dev)
+    if ids.shape[1] == 0:
+        raise ValueError("Prompt produced zero tokens.")
     toks = [session.tokenizer.decode([int(t)]) for t in ids[0].tolist()]
     return ids, toks
 
@@ -1022,6 +1024,266 @@ def run_sae_decompose(
     }
 
 
+CIRCUIT_PRESETS: Dict[str, List[str]] = {
+    "capitals": [
+        "The capital of France is",
+        "The capital of Germany is",
+        "The capital of Japan is",
+        "The capital of Italy is",
+        "The capital of Spain is",
+        "The capital of Canada is",
+        "The capital of Brazil is",
+        "The capital of Egypt is",
+    ],
+    "landmarks": [
+        "The Eiffel Tower is located in the city of",
+        "The Colosseum is located in the city of",
+        "Big Ben is located in the city of",
+        "The Statue of Liberty is located in the city of",
+        "The Taj Mahal is located in the city of",
+        "The Louvre is located in the city of",
+        "The Acropolis is located in the city of",
+        "The Space Needle is located in the city of",
+    ],
+    "antonyms": [
+        "The opposite of hot is",
+        "The opposite of big is",
+        "The opposite of fast is",
+        "The opposite of dark is",
+        "The opposite of hard is",
+        "The opposite of happy is",
+        "The opposite of old is",
+        "The opposite of open is",
+    ],
+    "arithmetic": [
+        "Two plus two equals",
+        "Three plus five equals",
+        "Four plus four equals",
+        "Six plus two equals",
+        "One plus nine equals",
+        "Five plus four equals",
+        "Seven plus one equals",
+        "Eight plus two equals",
+    ],
+}
+
+
+def _discover_quantized_circuit(
+    session: ModelSession,
+    model: nn.Module,
+    layers: List[str],
+    inps: List[torch.Tensor],
+    checks: List[torch.Tensor],
+    held_kind: str,
+    task: str,
+    keep_frac: float,
+    min_edges_per_layer: int,
+    max_display_edges: int,
+    target_idx: Optional[int],
+    ablation: str,
+) -> Dict[str, Any]:
+    """Neuron-level activation x gradient Taylor circuit discovery for 4-bit/8-bit models.
+
+    Quantized weights have requires_grad=False, so we enable gradients on the input embeddings
+    output and mask layer output neurons purely via forward hooks (zero weight mutation).
+    """
+    sums: Dict[str, Any] = {}
+
+    def _mean_hook(lname: str):
+        def _fwd(_m: nn.Module, _i: Any, out: Any) -> None:
+            t = (out[0] if isinstance(out, tuple) else out).detach().float()
+            t = t.reshape(-1, t.shape[-1])
+            total, count = sums.get(lname, (0.0, 0))
+            sums[lname] = (total + t.sum(0).cpu(), count + t.shape[0])
+        return _fwd
+
+    mh = [get_module(model, n).register_forward_hook(_mean_hook(n)) for n in layers]
+    try:
+        with torch.no_grad():
+            base_list = [_forward_logits(model, x, task)[0].detach().cpu().float() for x in inps]
+    finally:
+        for h in mh:
+            h.remove()
+    means = {k: total / count for k, (total, count) in sums.items()}
+    with torch.no_grad():
+        check_base = [_forward_logits(model, c, task)[0].detach().cpu().float() for c in checks]
+
+    @contextmanager
+    def _applied(masks: Optional[Dict[str, torch.Tensor]]):
+        hooks = []
+        try:
+            for lname, mask in (masks or {}).items():
+                mod = get_module(model, lname)
+                def _mask_hook(_m: nn.Module, _i: Any, out: Any, m_cpu=mask, mu_cpu=means.get(lname)):
+                    is_t = isinstance(out, tuple)
+                    t = out[0] if is_t else out
+                    m = m_cpu.to(device=t.device, dtype=t.dtype)
+                    if ablation == "mean" and mu_cpu is not None:
+                        t = t * m + mu_cpu.to(device=t.device, dtype=t.dtype) * (1 - m)
+                    else:
+                        t = t * m
+                    return (t,) + out[1:] if is_t else t
+                hooks.append(mod.register_forward_hook(_mask_hook))
+            yield
+        finally:
+            for h in hooks:
+                h.remove()
+
+    emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    targets: List[int] = []
+
+    def _taylor(masks: Optional[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+        scores: Dict[str, torch.Tensor] = {}
+        targets.clear()
+        acts: Dict[str, torch.Tensor] = {}
+        grads: Dict[str, torch.Tensor] = {}
+
+        def _cap(lname: str):
+            def _fwd(_m: nn.Module, _i: Any, out: Any) -> None:
+                t = out[0] if isinstance(out, tuple) else out
+                acts[lname] = t.detach().float()
+                if t.requires_grad:
+                    t.register_hook(lambda g, ln=lname: grads.__setitem__(ln, g.detach().float()))
+            return _fwd
+
+        emb_h = (
+            emb.register_forward_hook(lambda _m, _i, out: out.requires_grad_(True) if isinstance(out, torch.Tensor) else out)
+            if emb is not None else None
+        )
+        try:
+            with _applied(masks):
+                for inp in inps:
+                    model.zero_grad(set_to_none=True)
+                    acts.clear()
+                    grads.clear()
+                    fwd = [get_module(model, n).register_forward_hook(_cap(n)) for n in layers]
+                    try:
+                        logits, _ = _forward_logits(model, inp, task)
+                    finally:
+                        for h in fwd:
+                            h.remove()
+                    tgt = int(target_idx) if target_idx is not None else int(torch.argmax(logits[0, -1]).item())
+                    targets.append(tgt)
+                    loss_obj = F.log_softmax(logits[0, -1].float(), -1)[tgt]
+                    loss_obj.backward()
+                    for lname in layers:
+                        if lname not in acts or lname not in grads:
+                            continue
+                        a = acts[lname].cpu()
+                        g = grads[lname].cpu()
+                        if ablation == "mean" and lname in means:
+                            a = a - means[lname]
+                        s = (a * g).abs().reshape(-1, a.shape[-1]).sum(0)
+                        scores[lname] = scores.get(lname, 0) + s
+        finally:
+            if emb_h is not None:
+                emb_h.remove()
+            model.zero_grad(set_to_none=True)
+        return scores
+
+    def _select(scores: Dict[str, torch.Tensor], frac: float,
+                allowed: Optional[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+        if allowed:
+            scores = {n: torch.where(allowed[n], s, torch.full_like(s, -1.0)) for n, s in scores.items()}
+        flat = torch.cat([s.reshape(-1) for s in scores.values()])
+        thresh = float(torch.quantile(flat, 1.0 - frac).item())
+        masks = {}
+        for lname, score in scores.items():
+            mask = (score >= thresh) & (score >= 0)
+            min_k = min(int(min_edges_per_layer), int(score.numel()))
+            if int(mask.sum().item()) < min_k:
+                mask = torch.zeros_like(mask)
+                mask[torch.topk(score, k=min_k).indices] = True
+            masks[lname] = mask
+        return masks
+
+    layer_masks: Optional[Dict[str, torch.Tensor]] = None
+    for frac in ([f for f in (0.5, 0.25) if f > 1.5 * keep_frac] + [keep_frac]):
+        layer_scores = _taylor(layer_masks)
+        if not layer_scores or sum(int(s.numel()) for s in layer_scores.values()) == 0:
+            raise ValueError("No gradient flow found to score quantized circuit neurons.")
+        layer_masks = _select(layer_scores, frac, layer_masks)
+
+    total_n = sum(int(s.numel()) for s in layer_scores.values())
+    kept_total = 0
+    display_edges = []
+    layer_stats = []
+    random_masks: Dict[str, torch.Tensor] = {}
+    g_rand = torch.Generator().manual_seed(1)
+    for lname, score in layer_scores.items():
+        mask = layer_masks[lname]
+        k_cnt = int(mask.sum().item())
+        random_masks[lname] = torch.rand(score.shape, generator=g_rand) < (k_cnt / max(1, score.numel()))
+        kept_total += k_cnt
+        layer_stats.append({
+            "layer": lname,
+            "total_edges": int(score.numel()),
+            "kept_edges": k_cnt,
+            "keep_ratio": round(k_cnt / max(1, int(score.numel())), 4),
+        })
+        take = min(k_cnt, max(1, max_display_edges // max(1, len(layer_scores))))
+        for idx in torch.topk(score * mask.float(), k=take).indices.tolist():
+            display_edges.append({
+                "layer": lname,
+                "out_idx": int(idx),
+                "in_idx": -1,
+                "taylor_score": round(float(score[idx].item()), 6),
+            })
+    display_edges.sort(key=lambda e: e["taylor_score"], reverse=True)
+    display_edges = display_edges[:max_display_edges]
+
+    def _masked_logits(masks: Dict[str, torch.Tensor], inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+        with _applied(masks), torch.no_grad():
+            return [_forward_logits(model, x, task)[0].detach().cpu().float() for x in inputs]
+
+    def _faith(base: torch.Tensor, circ: torch.Tensor) -> Dict[str, float]:
+        mse = float(F.mse_loss(circ, base).item())
+        bp, cp = F.softmax(base[0, -1], dim=-1), F.softmax(circ[0, -1], dim=-1)
+        return {"prediction_match": float(int(bp.argmax().item() == cp.argmax().item())), "mse": mse,
+                "kl_divergence": float(F.kl_div(cp.clamp(min=1e-9).log(), bp, reduction="sum").item())}
+
+    def _mean_of(rows: List[Dict[str, float]]) -> Dict[str, float]:
+        return {k: round(sum(r[k] for r in rows) / len(rows), 6) for k in rows[0]} if rows else {}
+
+    n = len(inps)
+    circ_all = _masked_logits(layer_masks, [*inps, *checks])
+    rand_all = _masked_logits(random_masks, [*inps, *checks])
+    faith = _mean_of([_faith(b, c) for b, c in zip(base_list, circ_all[:n])])
+    baseline = _mean_of([_faith(b, c) for b, c in zip(base_list, rand_all[:n])])
+    held = _mean_of([_faith(b, c) for b, c in zip(check_base, circ_all[n:])])
+    held_rand = _mean_of([_faith(b, c) for b, c in zip(check_base, rand_all[n:])])
+    beats = faith["kl_divergence"] < baseline["kl_divergence"]
+
+    return {
+        "model_id": session.model_id,
+        "branch": session.current_branch,
+        "granularity": "neuron",
+        "keep_fraction_requested": round(keep_frac, 4),
+        "total_edges": total_n,
+        "kept_edge_count": kept_total,
+        "sparsity_achieved": round(1.0 - kept_total / max(1, total_n), 4),
+        "layer_stats": layer_stats,
+        "edges": display_edges,
+        "target": session.tokenizer.decode([targets[0]]) if targets else None,
+        "n_prompts": n,
+        "ablation": ablation,
+        "left_whole": [nm for nm in session.layer_names if nm not in layers],
+        "faithfulness": {**faith, "weights_restored": True},
+        "random_baseline": baseline,
+        "held_out": {"n": len(checks), "kind": held_kind, "circuit": held, "random": held_rand} if checks else None,
+        "summary": (
+            f"Quantized neuron circuit: kept {kept_total}/{total_n} neurons ({(100.0 * kept_total / max(1, total_n)):.1f}% active, "
+            f"{ablation} ablation{f', scored on {n} prompts' if n > 1 else ''}). Circuit: {faith['prediction_match']:.0%} prediction match, "
+            f"kl_divergence={faith['kl_divergence']:.5f}; random: {baseline['prediction_match']:.0%}, "
+            f"kl_divergence={baseline['kl_divergence']:.5f}"
+            + (" — the circuit beats chance." if beats else " — the circuit does NOT beat chance.")
+            + (f" On {len(checks)} {held_kind}: {held['prediction_match']:.0%} match "
+               f"(random {held_rand['prediction_match']:.0%})." if checks else "")
+            + " Weights untouched (hook-masked)."
+        ),
+    }
+
+
 def discover_circuit(
     session: ModelSession,
     prompt: Optional[str] = None,
@@ -1032,6 +1294,7 @@ def discover_circuit(
     answer: Optional[str] = None,
     ablation: str = "zero",
     prompts: Optional[List[str]] = None,
+    preset: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Taylor edge attribution (|W * grad_W|) of the answer's log-probability, then a temporary test.
 
@@ -1042,20 +1305,28 @@ def discover_circuit(
     With more prompts of one task, edges are scored over all of them, and every 4th is held out:
     a circuit from one prompt fits that sentence, not the task.
     """
-    _linear_only(session, "Circuit discovery")
+    _linear_only(session, "Circuit discovery", allow_quantized=True)
     if ablation not in ("zero", "mean"):
         raise ValueError("ablation is 'zero' or 'mean'.")
+    if preset:
+        if preset not in CIRCUIT_PRESETS:
+            raise ValueError(f"Unknown circuit preset '{preset}'. Choose from {', '.join(CIRCUIT_PRESETS)}.")
+        prompts = [*CIRCUIT_PRESETS[preset], *(prompts or [])]
     task = session.meta["task"]
     dev = get_model_device(session.active_model)
     model = session.active_model
     keep_frac = max(0.05, min(1.0, float(keep_fraction)))
 
+    target_idx_val = target_idx
     if task == "causal_lm":
-        texts = list(dict.fromkeys([prompt or session.meta["default_prompt"], *(p for p in prompts or [] if p.strip())]))
+        if preset:
+            texts = list(dict.fromkeys([*(p for p in prompts or [] if p.strip()), *([prompt] if prompt else [])]))
+        else:
+            texts = list(dict.fromkeys([prompt or session.meta["default_prompt"], *(p for p in prompts or [] if p.strip())]))
         held_texts = texts[3::4]
         inps = [_tokenize_single(session, t, dev)[0] for t in texts if t not in held_texts]
         if answer:
-            target_idx = answer_token(session, answer)
+            target_idx_val = answer_token(session, answer)
         checks = [_tokenize_single(session, t, dev)[0]
                   for t in held_texts or [t for t in session.check_prompts if t not in texts]]
         held_kind = "held-out prompts of the task" if held_texts else "held-out check sentences"
@@ -1067,6 +1338,13 @@ def discover_circuit(
     tied = getattr(model, "get_input_embeddings", lambda: None)()
     layers = [n for n in session.layer_names
               if tied is None or get_module(model, n).weight is not getattr(tied, "weight", None)]
+
+    if task == "causal_lm" and any(kinds.is_quantized_linear(get_module(model, n)) for n in layers):
+        return _discover_quantized_circuit(
+            session, model, layers, inps, checks, held_kind, task,
+            keep_frac, min_edges_per_layer, max_display_edges, target_idx_val, ablation,
+        )
+    target_idx = target_idx_val
 
     # Baseline outputs, and each layer's average input for mean ablation
     sums: Dict[str, Any] = {}

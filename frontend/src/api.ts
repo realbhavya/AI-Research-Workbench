@@ -541,7 +541,7 @@ export const api = {
 
   discoverCircuit: (
     modelId: string,
-    payload: { prompt?: string; keep_fraction?: number; answer?: string; ablation?: "zero" | "mean"; prompts?: string[] }
+    payload: { prompt?: string; keep_fraction?: number; answer?: string; ablation?: "zero" | "mean"; prompts?: string[]; preset?: "capitals" | "landmarks" | "antonyms" | "arithmetic" }
   ) =>
     req<CircuitDiscoverResponse>(
       `/models/${encodeURIComponent(modelId)}/trace/circuit`,

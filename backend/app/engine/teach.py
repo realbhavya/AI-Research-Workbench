@@ -79,17 +79,49 @@ def train(
     before = now = average()
     test_before = average(tests)
     done = 0
-    for step in range(int(steps)):
-        if now <= LEARNED:
-            break
-        done += 1
-        total = loss_of(data[step % len(data)]) + KEEP * drift(step)
-        grads = torch.autograd.grad(total, params, allow_unused=True)
-        for p, g in zip(params, grads):
-            p.grad = g
-        optimiser.step()
-        if (step + 1) % len(data) == 0 or step + 1 == int(steps):
-            now = average()
+    model = session.active_model
+    was_gc = bool(getattr(model, "is_activation_checkpointing", False))
+    enabled_gc = False
+    emb_hook = None
+    if session.device == "cuda" and not was_gc and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            enabled_gc = True
+        except Exception:
+            try:
+                model.gradient_checkpointing_enable()
+                enabled_gc = True
+            except Exception:
+                enabled_gc = False
+        if enabled_gc:
+            if hasattr(model, "enable_input_require_grads"):
+                try:
+                    model.enable_input_require_grads()
+                except Exception:
+                    pass
+            emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+            if emb is not None:
+                emb_hook = emb.register_forward_hook(lambda _m, _i, out: out.requires_grad_(True) if isinstance(out, torch.Tensor) else out)
+    try:
+        for step in range(int(steps)):
+            if now <= LEARNED:
+                break
+            done += 1
+            total = loss_of(data[step % len(data)]) + KEEP * drift(step)
+            grads = torch.autograd.grad(total, params, allow_unused=True)
+            for p, g in zip(params, grads):
+                p.grad = g
+            optimiser.step()
+            if (step + 1) % len(data) == 0 or step + 1 == int(steps):
+                now = average()
+    finally:
+        if emb_hook is not None:
+            emb_hook.remove()
+        if enabled_gc and hasattr(model, "gradient_checkpointing_disable"):
+            try:
+                model.gradient_checkpointing_disable()
+            except Exception:
+                pass
     for spec in session.additions:
         if spec["id"] in chosen:
             spec["trained"] = spec.get("trained", 0) + done

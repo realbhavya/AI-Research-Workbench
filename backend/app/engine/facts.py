@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.nn.functional as F
 
-from app.engine import llm
+from app.engine import kinds, llm
 
 CONTROLS = (
     "The sun rises in the",
@@ -102,11 +102,14 @@ PREFIXES = ("", "Here is a fact. ", "I looked it up. ", "Quick question. ")
 @torch.backends.cudnn.flags(enabled=False)  # cuDNN can't train LSTM/GRU parts in eval mode
 def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
            controls: List[str] = CONTROLS, steps: int = 80, subject: Optional[str] = None,
-           rewordings: List[str] = (), checks: List[str] = CHECKS, train_on: List[str] = ()) -> Dict[str, Any]:
+           rewordings: List[str] = (), checks: List[str] = CHECKS, train_on: List[str] = (),
+           spread_layers: int = 1) -> Dict[str, Any]:
     blocks = llm.find_blocks(model)
     if not 0 <= block < len(blocks):
         raise ValueError(f"There is no block {block}; this model has {len(blocks)}.")
-    layer = model.get_submodule(llm.mlp_layers(model, blocks[block])[1])
+    lo = max(0, block - max(1, int(spread_layers)) + 1)
+    target_blocks = list(range(lo, block + 1))
+    layers = [model.get_submodule(llm.mlp_layers(model, blocks[b])[1]) for b in target_blocks]
 
     def encode(text: str, special: bool = True) -> List[int]:
         return tokenizer(text, add_special_tokens=special)["input_ids"]
@@ -147,28 +150,36 @@ def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
     spots = [key_spot(h) for h in heads]
     others = [o for o in (encode(c) for c in controls) if o]
 
-    def layer_inputs(seqs: List[List[int]]) -> List[torch.Tensor]:  # what the edited layer receives, per text
-        got: List[torch.Tensor] = []
-        spy = layer.register_forward_hook(lambda _m, inp, _out: got.append(inp[0].detach()))
+    def multi_layer_inputs(seqs: List[List[int]]) -> List[List[torch.Tensor]]:  # per target layer, per text
+        got: List[Optional[torch.Tensor]] = [None] * len(layers)
+        spies = [
+            lyr.register_forward_hook(lambda _m, inp, _out, idx=idx: got.__setitem__(idx, inp[0].detach()))
+            for idx, lyr in enumerate(layers)
+        ]
         try:
             with torch.no_grad():
                 model(pad(seqs), use_cache=False)
         finally:
-            spy.remove()
-        return [got[0][i, :len(q)] for i, q in enumerate(seqs)]
+            for s in spies:
+                s.remove()
+        return [[got[idx][i, :len(q)] for i, q in enumerate(seqs)] for idx in range(len(layers))]
 
-    own, ctrl = layer_inputs(heads), layer_inputs(others) if others else []
-    key = torch.stack([h[a] for h, (a, _) in zip(own, spots)]).float().mean(0)
+    own_all = multi_layer_inputs(heads)
+    ctrl_all = multi_layer_inputs(others) if others else [[] for _ in layers]
+    keys = [torch.stack([h[a] for h, (a, _) in zip(own_all[idx], spots)]).float().mean(0) for idx in range(len(layers))]
+    key = keys[-1]
 
     # the other subjects the model sees as most like this one: the closest are trained to stay
     # unchanged, and every 7th of them is held out to measure leaks honestly
     kept_names: List[str] = []
     close_held: List[str] = []
-    kept, keep = [], []
+    kept: List[List[int]] = []
+    keep_all: List[List[torch.Tensor]] = [[] for _ in layers]
     if subject:
         pool = [s for s in SUBJECT_POOL if s.lower() not in subject.lower() and subject.lower() not in s.lower()]
         texts = [encode(prompt.replace(subject, s, 1)) for s in pool]
-        acts = layer_inputs(texts)
+        acts_all = multi_layer_inputs(texts)
+        acts = acts_all[-1]
         spot_of = [_find_last(t, encode(" " + s, False)) if _find_last(t, encode(" " + s, False)) >= 0
                    else _find_last(t, encode(s, False)) for t, s in zip(texts, pool)]
         like = [float(F.cosine_similarity(a[i].float(), key, 0)) if i >= 0 else -2.0 for a, i in zip(acts, spot_of)]
@@ -176,25 +187,32 @@ def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
         held_ids = set(order[2::7])
         kept_ids = [i for i in order if i not in held_ids]
         kept_names, close_held = [pool[i] for i in kept_ids], [pool[i] for i in order if i in held_ids]
-        kept, keep = [texts[i] for i in kept_ids], [acts[i] for i in kept_ids]
+        kept = [texts[i] for i in kept_ids]
+        keep_all = [[acts_all[idx][i] for i in kept_ids] for idx in range(len(layers))]
     with torch.no_grad():
         usual = last_log_probs(others + kept)
-    # The edit should fire on the subject only: not on the prompt's other words, which sentences about
-    # other subjects share ("…is located in the city of"), not on the same sentence about other
-    # subjects (every word), and not on the controls.
-    rows = [h[[i for i in range(len(h)) if not a - sp < i <= a]] for h, (a, sp) in zip(own, spots)]
-    rows += [*keep, *(c[-1:] for c in ctrl), *(c[:-1] for c in ctrl)]
-    # remove the directions those positions use (SVD: only directions really there, unlike QR on
-    # dependent rows); at most a quarter of them, or a small model's key has nothing left to act on
-    _, size, vh = torch.linalg.svd(torch.cat(rows).float(), full_matrices=False)
-    basis = vh[size > 1e-4 * size[0]][: max(1, key.numel() // 4)].T
-    u = key - basis @ (basis.T @ key)
-    if u.norm() < 1e-6:
-        u = key.clone()
-    u = u / u.norm()
-    reach = float(key @ u)
-    if abs(reach) < 1e-6:
-        raise ValueError("This layer receives nothing for that prompt; try another block.")
+
+    # Smooth ridge-covariance projection (ROME/MEMIT-style C^-1 key weighting) per target layer.
+    us: List[torch.Tensor] = []
+    reaches: List[float] = []
+    for idx in range(len(layers)):
+        own_i, keep_i, ctrl_i, key_i = own_all[idx], keep_all[idx], ctrl_all[idx], keys[idx]
+        rows = [h[[j for j in range(len(h)) if not a - sp < j <= a]] for h, (a, sp) in zip(own_i, spots)]
+        rows += [*keep_i, *(c[-1:] for c in ctrl_i), *(c[:-1] for c in ctrl_i)]
+        mat = torch.cat(rows).float()
+        _, size, vh = torch.linalg.svd(mat, full_matrices=False)
+        eig = (size ** 2) / max(1, mat.shape[0])
+        lam = max(1e-4, 0.05 * float(eig.mean().item()))
+        shrink = eig / (eig + lam)
+        u_i = key_i - vh.T @ (shrink * (vh @ key_i))
+        if u_i.norm() < 1e-6:
+            u_i = key_i.clone()
+        u_i = u_i / u_i.norm()
+        reach_i = float(key_i @ u_i)
+        if abs(reach_i) < 1e-6:
+            raise ValueError(f"Block {target_blocks[idx]} receives nothing for that prompt; try another block.")
+        us.append(u_i)
+        reaches.append(reach_i)
 
     want = torch.tensor(wanted, device=device)
 
@@ -223,11 +241,24 @@ def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
                     "neighbours": probe(neighbours), "rewordings": probe(rewordings)}
 
     was = survey()
-    out_size = layer.weight.shape[1 if layer.__class__.__name__ == "Conv1D" else 0]
-    v = torch.zeros(out_size, device=device, requires_grad=True)
-    optimiser = torch.optim.Adam([v], lr=0.1 / abs(reach))
-    nudge = layer.register_forward_hook(
-        lambda _m, inp, out: out + (inp[0] @ u.to(out.dtype)).unsqueeze(-1) * v.to(out.dtype))
+    n_spread = len(layers)
+    vs = [
+        torch.zeros(
+            int(lyr.out_features) if hasattr(lyr, "out_features")
+            else lyr.weight.shape[1 if lyr.__class__.__name__ == "Conv1D" else 0],
+            device=device, requires_grad=True,
+        )
+        for lyr in layers
+    ]
+    optimiser = torch.optim.Adam(
+        [{"params": [v_i], "lr": 0.1 / (abs(r_i) * n_spread)} for v_i, r_i in zip(vs, reaches)]
+    )
+    nudges = [
+        lyr.register_forward_hook(
+            lambda _m, inp, out, u_i=u_i, v_i=v_i: out + (inp[0] @ u_i.to(out.dtype)).unsqueeze(-1) * v_i.to(out.dtype)
+        )
+        for lyr, u_i, v_i in zip(layers, us, vs)
+    ]
     with torch.no_grad():
         before = float(answer_log_prob([start])[0].exp())
     used = 0
@@ -239,15 +270,30 @@ def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
             drift = kl[:len(others)].sum() / max(1, len(others)) + kl[len(others):].sum() / max(1, len(kept))
             if log_ps.min().item() > -0.2 and used > 1:  # every lead-in, not just on average
                 break
-            loss = -log_p + 5.0 * drift + 1e-3 * (v * reach).pow(2).mean()
-            v.grad = torch.autograd.grad(loss, v)[0]
+            reg = sum((v_i * r_i).pow(2).mean() for v_i, r_i in zip(vs, reaches)) / n_spread
+            loss = -log_p + 5.0 * drift + 1e-3 * reg
+            grads = torch.autograd.grad(loss, vs)
+            for v_i, g_i in zip(vs, grads):
+                v_i.grad = g_i
             optimiser.step()
     finally:
-        nudge.remove()
+        for h in nudges:
+            h.remove()
 
+    from app.engine.runtime import get_canonical_weight, write_quantized_linear
+
+    any_quantized = False
     with torch.no_grad():
-        delta = torch.outer(v.detach(), u).to(layer.weight.dtype)  # (out, in)
-        layer.weight += delta.T if layer.__class__.__name__ == "Conv1D" else delta
+        for lyr, v_i, u_i in zip(layers, vs, us):
+            delta = torch.outer(v_i.detach(), u_i)  # (out, in)
+            if kinds.is_quantized_linear(lyr):
+                any_quantized = True
+                w_dq = get_canonical_weight(lyr).float()
+                write_quantized_linear(lyr, w_dq + delta.to(w_dq.device, torch.float32))
+            elif lyr.__class__.__name__ == "Conv1D":
+                lyr.weight += delta.T.to(lyr.weight.dtype)
+            else:
+                lyr.weight += delta.to(lyr.weight.dtype)
         after = float(answer_log_prob([start])[0].exp())
         now_c = last_log_probs(others) if others else usual[:0]
 
@@ -278,9 +324,12 @@ def change(model, tokenizer, device: str, prompt: str, answer: str, block: int,
     if subject and block == len(blocks) - 1 and at < len(start) - 1:
         warnings.append("This is the last block: no later block can carry a change at the subject to the "
                         "answer. Pick an earlier block.")
+    if any_quantized:
+        warnings.append("Quantized model: MLP layer(s) were dequantized, edited, and re-quantized in-place "
+                        "(slight rounding error possible; reload to restore original packed weights).")
     if any(c["kl"] > 0.5 for c in checked):
         warnings.append("Some held-out check sentences changed noticeably.")
-    return {"block": block, "before": before, "after": after, "steps": used, "subject": subject,
+    return {"block": block, "blocks_edited": target_blocks, "before": before, "after": after, "steps": used, "subject": subject,
             "controls": moved, "controls_note": "Trained to stay the same, so they cannot show side effects.",
             "checks": checked, "neighbours": paired("neighbours"), "rewordings": paired("rewordings"),
             "kept_subjects": kept_names, "warnings": warnings}

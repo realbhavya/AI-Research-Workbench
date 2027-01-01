@@ -206,6 +206,7 @@ class CircuitDiscoverRequest(BaseModel):
     answer: Optional[str] = Field(None, max_length=100)  # the answer word to explain, instead of target_idx
     ablation: Literal["zero", "mean"] = "zero"           # what removed edges become
     prompts: List[str] = Field(default_factory=list, max_length=50)  # more prompts of the same task
+    preset: Optional[Literal["capitals", "landmarks", "antonyms", "arithmetic"]] = None
 
 
 class CompareModelsRequest(BaseModel):
@@ -373,6 +374,7 @@ class FactRequest(BaseModel):
     subject: Optional[str] = Field(None, max_length=200)   # the edit keys on it; without one, on the last word
     rewordings: List[str] = Field(default_factory=list, max_length=10)  # other phrasings that should change too
     train_on: List[str] = Field(default_factory=list, max_length=10)    # more phrasings to train on (not measured)
+    spread_layers: int = Field(1, ge=1, le=5)                           # >1 spreads edit MEMIT-style across MLP blocks
     run_eval: bool = False
 
 

@@ -1179,5 +1179,173 @@ assert c.delete("/graphs/tmp_del_g").status_code == 200
 assert c.delete("/graphs/tmp_del_g").status_code == 404
 assert all(g["graph_id"] != "tmp_del_g" for g in c.get("/graphs").json()["graphs"])
 
+# -------- limitation removals: 14-arch matrix, MEMIT spread, circuit presets, qwen35 GGUF, CUDA int4 --------
+from transformers import (
+    LlamaConfig, LlamaForCausalLM,
+    MistralConfig, MistralForCausalLM,
+    Qwen2Config, Qwen2ForCausalLM,
+    Qwen3Config, Qwen3ForCausalLM,
+    Qwen3_5ForCausalLM, Qwen3_5TextConfig,
+    Qwen3MoeConfig, Qwen3MoeForCausalLM,
+    Gemma2Config, Gemma2ForCausalLM,
+    Gemma3TextConfig, Gemma3ForCausalLM,
+    Phi3Config, Phi3ForCausalLM,
+    GPTNeoXConfig, GPTNeoXForCausalLM,
+    OPTConfig, OPTForCausalLM,
+    Starcoder2Config, Starcoder2ForCausalLM,
+    FalconConfig, FalconForCausalLM,
+)
+_ARCH_SPECS = [
+    ("gpt2", GPT2LMHeadModel, GPT2Config(vocab_size=64, n_embd=32, n_layer=2, n_head=4, n_positions=32)),
+    ("llama", LlamaForCausalLM, LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)),
+    ("mistral", MistralForCausalLM, MistralConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)),
+    ("qwen2", Qwen2ForCausalLM, Qwen2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)),
+    ("qwen3", Qwen3ForCausalLM, Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8)),
+    ("qwen3_moe", Qwen3MoeForCausalLM, Qwen3MoeConfig(vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, num_experts=4, num_experts_per_tok=2)),
+    ("qwen3_5", Qwen3_5ForCausalLM, Qwen3_5TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8, linear_conv_kernel_dim=4, layer_types=["linear_attention", "full_attention"])),
+    ("gemma2", Gemma2ForCausalLM, Gemma2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8)),
+    ("gemma3", Gemma3ForCausalLM, Gemma3TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8)),
+    ("phi3", Phi3ForCausalLM, Phi3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, pad_token_id=0, bos_token_id=1, eos_token_id=2)),
+    ("gpt_neox", GPTNeoXForCausalLM, GPTNeoXConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4)),
+    ("opt", OPTForCausalLM, OPTConfig(vocab_size=64, hidden_size=32, ffn_dim=64, num_hidden_layers=2, num_attention_heads=4, word_embed_proj_dim=32)),
+    ("starcoder2", Starcoder2ForCausalLM, Starcoder2Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)),
+    ("falcon", FalconForCausalLM, FalconConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2, num_attention_heads=4)),
+]
+for _aname, _acls, _acfg in _ARCH_SPECS:
+    _am = _acls(_acfg).eval()
+    _blks = llm.find_blocks(_am)
+    assert len(_blks) == 2, _aname
+    _sz = llm.sizes(_am)
+    assert _sz["hidden"] == 32 and _sz["mlp"] > 0, (_aname, _sz)
+    _lora = llm.build(_am, {"id": "lora", "type": "lora", "block": None, "strength": 1.0, "seed": 1})
+    assert _lora is not None, _aname
+    if _aname not in ("qwen3_moe", "falcon"):
+        _ups, _dn = llm.mlp_layers(_am, _blks[0])
+        assert _ups and _dn, (_aname, _ups, _dn)
+
+# Multi-layer MEMIT fact edit (spread_layers=2) + circuit preset on a fresh unedited model
+_memit_dir = os.path.join(TMP, "memit_gpt2")
+PreTrainedTokenizerFast(tokenizer_object=tk, eos_token="<eos>", unk_token="<unk>").save_pretrained(_memit_dir)
+torch.manual_seed(7)
+GPT2LMHeadModel(GPT2Config(vocab_size=64, n_embd=64, n_layer=3, n_head=4, n_positions=64, eos_token_id=0, bos_token_id=0)).save_pretrained(_memit_dir)
+load("mm", key=_memit_dir, source_type="huggingface", local_files_only=True)
+_s_mm = registry.sessions["mm"]
+_mm_before = {k: v.clone() for k, v in _s_mm.active_model.state_dict().items()}
+_memit = post("/models/mm/blocks/fact", prompt="The capital of France is", answer="Hello", subject="France", block=1, spread_layers=2)
+assert _memit["blocks_edited"] == [0, 1] and _memit["after"] > _memit["before"], _memit
+post("/models/mm/undo")
+assert all(torch.equal(v, _mm_before[k]) for k, v in _s_mm.active_model.state_dict().items()), "MEMIT undo"
+_cp = post("/models/mm/trace/circuit", preset="capitals", ablation="mean")
+assert _cp["n_prompts"] == 6 and _cp["held_out"]["n"] == 2, _cp
+post("/models/mm/trace/circuit", status=422, preset="bogus")
+
+# Synthetic qwen35 GGUF round-trip via gguf.GGUFWriter
+import gguf, numpy as np
+_gg_dir = os.path.join(TMP, "qwen35_gguf")
+os.makedirs(_gg_dir, exist_ok=True)
+_gg_path = os.path.join(_gg_dir, "tiny-qwen35.gguf")
+_qcfg_g = Qwen3_5TextConfig(
+    vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+    num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8,
+    linear_value_head_dim=8, linear_conv_kernel_dim=4,
+    layer_types=["linear_attention", "full_attention"],
+)
+_qm = Qwen3_5ForCausalLM(_qcfg_g).eval()
+_gw = gguf.GGUFWriter(_gg_path, "qwen35")
+_gw.add_block_count(2)
+_gw.add_embedding_length(32)
+_gw.add_feed_forward_length(64)
+_gw.add_head_count(4)
+_gw.add_head_count_kv(2)
+_gw.add_key_length(8)
+_gw.add_layer_norm_rms_eps(1e-6)
+_gw.add_context_length(128)
+_gw.add_uint32("qwen35.ssm.conv_kernel", 4)
+_gw.add_uint32("qwen35.ssm.state_size", 8)
+_gw.add_uint32("qwen35.ssm.group_count", 2)
+_gw.add_uint32("qwen35.ssm.time_step_rank", 4)
+_gw.add_uint32("qwen35.ssm.inner_size", 32)
+_gw.add_token_list([f"t{i}" for i in range(32)])
+_gw.add_string("tokenizer.ggml.model", "gpt2")
+_gw.add_uint32("tokenizer.ggml.eos_token_id", 0)
+_gw.add_uint32("tokenizer.ggml.bos_token_id", 1)
+_qsd = _qm.state_dict()
+_gw.add_tensor("token_embd.weight", _qsd["model.embed_tokens.weight"].float().numpy())
+_gw.add_tensor("output_norm.weight", _qsd["model.norm.weight"].float().numpy() + 1.0)
+for _i in range(2):
+    _gw.add_tensor(f"blk.{_i}.attn_norm.weight", _qsd[f"model.layers.{_i}.input_layernorm.weight"].float().numpy() + 1.0)
+    _gw.add_tensor(f"blk.{_i}.post_attention_norm.weight", _qsd[f"model.layers.{_i}.post_attention_layernorm.weight"].float().numpy() + 1.0)
+    _gw.add_tensor(f"blk.{_i}.ffn_gate.weight", _qsd[f"model.layers.{_i}.mlp.gate_proj.weight"].float().numpy())
+    _gw.add_tensor(f"blk.{_i}.ffn_up.weight", _qsd[f"model.layers.{_i}.mlp.up_proj.weight"].float().numpy())
+    _gw.add_tensor(f"blk.{_i}.ffn_down.weight", _qsd[f"model.layers.{_i}.mlp.down_proj.weight"].float().numpy())
+    if _i == 1:
+        _gw.add_tensor(f"blk.{_i}.attn_q.weight", _qsd[f"model.layers.{_i}.self_attn.q_proj.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.attn_k.weight", _qsd[f"model.layers.{_i}.self_attn.k_proj.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.attn_v.weight", _qsd[f"model.layers.{_i}.self_attn.v_proj.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.attn_output.weight", _qsd[f"model.layers.{_i}.self_attn.o_proj.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.attn_q_norm.weight", _qsd[f"model.layers.{_i}.self_attn.q_norm.weight"].float().numpy() + 1.0)
+        _gw.add_tensor(f"blk.{_i}.attn_k_norm.weight", _qsd[f"model.layers.{_i}.self_attn.k_norm.weight"].float().numpy() + 1.0)
+    else:
+        _gw.add_tensor(f"blk.{_i}.attn_qkv.weight", _qsd[f"model.layers.{_i}.linear_attn.in_proj_qkv.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.attn_gate.weight", _qsd[f"model.layers.{_i}.linear_attn.in_proj_z.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_out.weight", _qsd[f"model.layers.{_i}.linear_attn.out_proj.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_beta.weight", _qsd[f"model.layers.{_i}.linear_attn.in_proj_b.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_alpha.weight", _qsd[f"model.layers.{_i}.linear_attn.in_proj_a.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_conv1d.weight", _qsd[f"model.layers.{_i}.linear_attn.conv1d.weight"].squeeze(1).float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_norm.weight", _qsd[f"model.layers.{_i}.linear_attn.norm.weight"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_dt.bias", _qsd[f"model.layers.{_i}.linear_attn.dt_bias"].float().numpy())
+        _gw.add_tensor(f"blk.{_i}.ssm_a", (-torch.exp(_qsd[f"model.layers.{_i}.linear_attn.A_log"].float())).numpy())
+_gw.write_header_to_file()
+_gw.write_kv_data_to_file()
+_gw.write_tensors_to_file()
+_gw.close()
+_qgg = post("/models/load", model_key=_gg_path, source_type="huggingface", model_id="q35_gguf", device="cpu", local_files_only=True)
+assert _qgg["arch_family"] == "hf_qwen3_5" and _qgg["capabilities"]["blocks"] is True, _qgg
+assert post("/models/q35_gguf/trace/run", prompt="t2 t3")["attention_flow"]["layers"], "q35 gguf trace"
+post("/models/q35_gguf/infer", prompt="t2 t3")
+assert post("/models/q35_gguf/abliterate/scan", target_prompts=["t2 t3", "t4 t5"], baseline_prompts=["t6 t7", "t8 t9"])["target_kind"] == "blocks"
+
+# 2. CUDA int4 quantized unlock checks (on tiny Llama so Linear4bit is exercised, GPT-2 Conv1D isn't quantized by bnb)
+if torch.cuda.is_available():
+    _l_dir = os.path.join(TMP, "bigllama")
+    _ltk = Tokenizer(models.WordLevel({w: i for i, w in enumerate(["<eos>", "<unk>", "The", "capital", "of", "France", "is", "Hello", "world", "Germany", "Japan", "Italy", "Spain", "Canada", "Brazil", "Egypt"])}, unk_token="<unk>"))
+    _ltk.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=_ltk, eos_token="<eos>", unk_token="<unk>").save_pretrained(_l_dir)
+    torch.manual_seed(0)
+    LlamaForCausalLM(LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2, eos_token_id=0, bos_token_id=0)).save_pretrained(_l_dir)
+    _ql = post("/models/load", model_key=_l_dir, source_type="huggingface", model_id="q4t", device="cuda", quantization="int4", local_files_only=True)
+    assert _ql["capabilities"]["weight_edit"] is True and _ql["capabilities"]["fact_edit"] is True, _ql
+    _qs = registry.sessions["q4t"]
+    assert _qs.is_quantized is True
+    _q_fc = "model.layers.0.mlp.down_proj"
+    _w_before = post("/models/q4t/surgery/edit", layer=_q_fc, param="weight", index=[0, 0], value=0.5)
+    assert "quantized_note" in _w_before, _w_before
+    post("/models/q4t/surgery/edge", layer=_q_fc, out_idx=0, in_idx=1, mode="soft_mute")
+    _qc = post("/models/q4t/trace/circuit", preset="capitals", ablation="mean")
+    assert _qc.get("granularity") == "neuron" and _qc["kept_edge_count"] > 0, _qc
+    _qf = post("/models/q4t/blocks/fact", prompt="The capital of France is", answer="Hello", block=0)
+    assert _qf["after"] >= _qf["before"] - 1e-4 or _qf["warnings"], _qf
+    _qt = post("/models/q4t/blocks/teach", examples=["The capital of France is Hello"], steps=2, target="lora")
+    assert _qt["steps"] == 2, _qt
+    post("/models/q4t/blocks/widen", block=0, count=8)
+    post("/models/q4t/surgery/edge", layer=_q_fc, out_idx=0, in_idx=1, mode="restore")
+    post("/models/q4t/blocks/remove", id="lora")
+    post("/models/q4t/blocks/layout", status=400, order=[0, 0, 1])
+    post("/models/q4t/blocks/layout", order=[1, 0, 2])
+    assert c.delete("/models/q4t").status_code == 200
+    # CUDA int8 (Linear8bitLt) SCB/CB dequantize & re-pack round-trip check
+    from app.engine.runtime import get_canonical_weight as _gcw
+    _q8 = post("/models/load", model_key=_l_dir, source_type="huggingface", model_id="q8t", device="cuda", quantization="int8", local_files_only=True)
+    assert _q8["quantization"] == "int8", _q8
+    post("/models/q8t/infer", prompt="The capital of France is")
+    post("/models/q8t/surgery/edit", layer=_q_fc, param="weight", index=[0, 0], value=0.25)
+    _q8_val = float(_gcw(registry.sessions["q8t"].active_model.get_submodule(_q_fc))[0, 0].item())
+    assert abs(_q8_val - 0.25) < 0.01, f"int8 readback err: {_q8_val}"
+    post("/models/q8t/infer", prompt="The capital of France is")
+    _q8_val2 = float(_gcw(registry.sessions["q8t"].active_model.get_submodule(_q_fc))[0, 0].item())
+    assert abs(_q8_val2 - 0.25) < 0.01, f"int8 post-fwd readback err: {_q8_val2}"
+    assert c.delete("/models/q8t").status_code == 200
+
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

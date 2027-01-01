@@ -299,6 +299,25 @@ Clean Round-6 regression & unseen benchmarks (greedy decode → re-tokenize → 
 
 ---
 
+## Post-Audit Limitation Removal Verification
+
+Verified removals across the 6 practical limitations (keeping honest notes for fundamental ML limits and local-tool scope):
+
+| Area | Check | Measured Result | Status |
+| :--- | :--- | :--- | :---: |
+| **Quantized `int4` unlock** | Tiny Llama `Linear4bit` on CUDA: `surgery/edit`, `surgery/edge`, `trace/circuit`, `blocks/fact` (`spread_layers=2`), `blocks/teach` (LoRA + GC), `blocks/widen`, `blocks/layout` | All 7 ops passed; neuron circuit `568/1600` (beats chance); LoRA loss `3.8816 -> 3.6198`; duplicate block blocked (`400`) | PASS |
+| **GGUF → `int4` NF4** | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`q4_k_m.gguf`) loaded with `quantization="int4"` on RTX 3060 (6 GB) | **`1,546.6 MB` alloc / `1,554.0 MB` reserved** (down from `~3,391 MB` BF16, **2.2× smaller**); `infer` = `' Paris'`; `28` trace layers; neuron circuit `278,970/797,056` (`67%` match, `KL=0.30529`); `layout` delete `28 -> 27` | PASS |
+| **Native `qwen35` GGUF (real + synthetic)** | Real `unsloth/Qwen3.5-0.8B-GGUF` (`Qwen3.5-0.8B-Q4_K_M.gguf`) in `int4` & `bf16` on RTX 3060, plus synthetic `GGUFWriter` round-trip | Fixed `(1+w)` RMSNorm centering, `partial_rotary_factor=0.25`, and tied `lm_head` CUDA move (`remove_duplicate=False` + `tie_weights()`). **INT4:** `59.17 s` load, **`738.2 MB` alloc / `766.0 MB` resv** (vs **`1,459 MB` BF16**, **2× smaller**), exact matching generation (`' Paris'` #3), `6` eager attn layers, `abliterate/scan` `model.layers.12`, neuron circuit `139,983/399,936` (`17%` vs `0%` random) | PASS |
+| **Live CUDA `int8` (`Linear8bitLt`)** | `Qwen/Qwen2.5-0.5B` loaded in `int8` on RTX 3060: `infer`, `surgery/edit`, `surgery/edge`, `trace/circuit`, `blocks/fact` (`spread_layers=2`), `blocks/teach` (LoRA+GC), `abliterate` bake, `widen`, `layout` | Fixed `state.CB`/`state.SCB` dequant readback (`err: 126.82 -> 0.00000`) & `init_8bit_state()` order. `edit` readback `0.25000` (before & after fwd); `abliterate` bake `4` mats **`max_res=0.00268`** (down from `4.10052`); MEMIT `fact` `[9, 10]` **`0.0005 -> 0.9686`**; circuit `83%` match (`KL=0.01968`) | PASS |
+| **Live Chrome UI (Circuit Preset)** | `q25_05_nf4` (`int4`, `436 MB`) → `Tracer` → `5 · SAE & Circuit` → `Country → Capital (8)` → `Discover Circuit` | All 8 prompts populated; `27/27` app HTTP `200`, `0` app console errors; **`106,445/304,128` neurons (`33%` match, `KL=1.04431` vs `0%` random, `KL=5.29157`; held-out `50%` vs `0%` random)**; layer table rendered cleanly | PASS |
+| **14-architecture matrix** | `gpt2`, `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `gemma2`, `gemma3`, `phi3`, `gpt_neox`, `opt`, `starcoder2`, `falcon` | `find_blocks`, `sizes`, `lora` build passed **14/14**; `mlp_layers` passed **12/12** non-MoE/non-Falcon (fixed Falcon `self_attention`, Phi-3 `gate_up_proj`, OPT `fc1`/`fc2`/`ffn_dim`) | PASS |
+| **Fact editing (ridge + MEMIT)** | `spread_layers=2` + smooth ridge covariance $C^{-1}$ on tiny GPT-2 + undo | `blocks_edited=[0, 1]`, prob `0.0169 -> 0.0521`, undo restored both blocks bit-for-bit | PASS |
+| **Multi-prompt circuit presets** | `POST /models/{id}/trace/circuit` with `preset="capitals"` + invalid `"bogus"` | `6` train / `2` held-out prompts; `"bogus"` rejected with `422` | PASS |
+| **GPU memory protections** | Global `_gpu_lock` on heavy CUDA routes (incl. `/abliterate/*`), LRU CPU offload (`make_gpu_room`/`ensure_on_device`), LoRA activation checkpointing | Implemented & exercised under `verify_fixes.py` | PASS |
+| **MCP & Frontend** | `verify_mcp.py`, `tsc --noEmit --noUnusedLocals --noUnusedParameters`, `npm run build` | `87 tools` PASS (`13s`); strict `tsc` exit `0`; Vite build `1.04s` | PASS |
+
+---
+
 ## Reproducibility
 
 ```bash

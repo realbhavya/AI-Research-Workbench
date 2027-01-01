@@ -72,16 +72,35 @@ def _resized(layer: nn.Linear, n_in: int, n_out: int) -> nn.Linear:
     return new.eval()
 
 
+from app.engine import kinds
+
+
 def widen(model: nn.Module, grow_out: List[str], grow_in: str, count: int) -> None:
-    """Adds `count` neurons to the inside of an MLP (Linear or Conv1D layers).
+    """Adds `count` neurons to the inside of an MLP (Linear, Conv1D, or quantized Linear).
 
     Incoming weights are small and random so training can use the neurons; outgoing weights
     are zero, so the output is unchanged.
     """
+    from app.engine.runtime import get_canonical_weight, write_quantized_linear
+
     for name, outputs in [(n, True) for n in grow_out] + [(grow_in, False)]:
         parent, _, leaf = name.rpartition(".")
         holder = model.get_submodule(parent)
         old = holder._modules[leaf]
+        if kinds.is_quantized_linear(old):
+            w = get_canonical_weight(old).float()
+            n_out, n_in = w.shape
+            big = w.new_zeros((n_out + count, n_in) if outputs else (n_out, n_in + count))
+            big[:n_out, :n_in] = w
+            if outputs:
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(n_out)
+                    big[n_out:] = torch.randn(count, n_in, device=w.device, dtype=torch.float32) * 0.02
+            write_quantized_linear(old, big)
+            if outputs and getattr(old, "bias", None) is not None:
+                b = old.bias.detach()
+                old.bias = nn.Parameter(torch.cat([b, b.new_zeros(count)]))
+            continue
         conv1d = old.__class__.__name__ == "Conv1D"
         w = old.weight.detach()
         w = w.T if conv1d else w  # (out, in) from here on
