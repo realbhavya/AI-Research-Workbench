@@ -1101,7 +1101,7 @@ export const TracerPane: React.FC<Props> = ({
                       More prompts of the same task, one per line. The circuit is scored over all of them; every 4th is
                       held out to test it on prompts it never saw. One prompt finds what fits that sentence only.
                     </label>
-                    <textarea className="input mono" rows={3} aria-label="Circuit prompts" value={circuitPrompts}
+                    <textarea className="input mono" rows={Math.min(8, Math.max(3, circuitPrompts.split("\n").length))} aria-label="Circuit prompts" value={circuitPrompts}
                       placeholder={"The Colosseum is located in the city of\nBig Ben is located in the city of"}
                       onChange={(e) => setCircuitPrompts(e.target.value)} />
                   </>
