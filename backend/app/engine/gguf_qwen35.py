@@ -126,8 +126,12 @@ def load_qwen35_gguf(
     gguf_file: str,
     local_files_only: bool = False,
     dtype: torch.dtype = torch.bfloat16,
-) -> Tuple[nn.Module, Any]:
-    """Loads a Qwen3.5 GGUF file into a `Qwen3_5ForCausalLM` on CPU."""
+    quantization: Optional[str] = None,
+    device: str = "cpu",
+) -> Tuple[nn.Module, Any, Optional[str]]:
+    """Streams a Qwen3.5 GGUF file onto a meta-device `Qwen3_5ForCausalLM` (direct int4/int8 on CUDA)."""
+    import gc
+    import math
     import gguf
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
@@ -166,6 +170,16 @@ def load_qwen35_gguf(
     emb_tensor = tensors.get("token_embd.weight")
     vocab_size = int(emb_tensor.shape[-1]) if emb_tensor is not None else len(tok)
 
+    resolved_q: Optional[str] = quantization if quantization in ("int4", "int8") else None
+    if resolved_q is None and quantization == "auto" and str(device).startswith("cuda") and torch.cuda.is_available():
+        est_bytes = sum(math.prod(int(x) for x in t.shape) * (2 if dtype == torch.bfloat16 else 4) for t in reader.tensors)
+        if est_bytes > 0.60 * torch.cuda.mem_get_info()[0]:
+            resolved_q = "int4"
+
+    stream_cuda = resolved_q in ("int4", "int8") and str(device).startswith("cuda") and torch.cuda.is_available()
+    target_dev = "cuda:0" if stream_cuda else "cpu"
+    compute_dt = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if stream_cuda else dtype
+
     cfg = Qwen3_5TextConfig(
         vocab_size=vocab_size,
         hidden_size=hidden,
@@ -186,44 +200,103 @@ def load_qwen35_gguf(
         tie_word_embeddings="output.weight" not in tensors,
     )
     cfg._attn_implementation = "eager"
-    model = Qwen3_5ForCausalLM(cfg).to(dtype=dtype)
+    with torch.device("meta"):
+        model = Qwen3_5ForCausalLM(cfg)
+    model.model.rotary_emb = type(model.model.rotary_emb)(cfg).to(target_dev)
+
+    bnb = None
+    if stream_cuda:
+        import bitsandbytes as bnb
 
     def _get(name: str) -> Optional[torch.Tensor]:
         t = tensors.get(name)
         if t is None:
             return None
         arr = gguf.dequantize(t.data, t.tensor_type)
-        return torch.from_numpy(arr.copy()).to(dtype=dtype)
-
-    state = model.state_dict()
+        return torch.from_numpy(arr.copy()).to(dtype=compute_dt)
 
     def _put(dst: str, val: Optional[torch.Tensor]) -> None:
-        if val is None or dst not in state:
+        if val is None:
             return
-        if state[dst].shape != val.shape:
+        owner_name, _, attr = dst.rpartition(".")
+        try:
+            owner = model.get_submodule(owner_name) if owner_name else model
+        except AttributeError:
+            return
+        if attr not in owner._parameters:
+            return
+        target = owner._parameters[attr]
+        if target.shape != val.shape:
             # Handle 2D GGUF ssm_conv1d -> (D, 1, K)
-            if val.ndim == 2 and state[dst].ndim == 3 and state[dst].shape[1] == 1:
-                if val.shape == (state[dst].shape[0], state[dst].shape[2]):
+            if val.ndim == 2 and target.ndim == 3 and target.shape[1] == 1:
+                if val.shape == (target.shape[0], target.shape[2]):
                     val = val.unsqueeze(1)
-                elif val.shape == (state[dst].shape[2], state[dst].shape[0]):
+                elif val.shape == (target.shape[2], target.shape[0]):
                     val = val.T.unsqueeze(1)
-        if state[dst].shape != val.shape:
+        if target.shape != val.shape:
             raise ValueError(
-                f"GGUF shape mismatch for '{dst}': expected {tuple(state[dst].shape)}, got {tuple(val.shape)}."
+                f"GGUF shape mismatch for '{dst}': expected {tuple(target.shape)}, got {tuple(val.shape)}."
             )
-        state[dst] = val.to(dtype=state[dst].dtype)
+        if stream_cuda and attr == "weight" and isinstance(owner, nn.Linear) and owner_name != "lm_head":
+            has_bias = owner.bias is not None and owner.bias.device.type != "meta"
+            if resolved_q == "int4":
+                qmod: nn.Module = bnb.nn.Linear4bit(
+                    owner.in_features, owner.out_features, bias=has_bias,
+                    compute_dtype=compute_dt, compress_statistics=True, quant_type="nf4",
+                )
+                qmod.weight = bnb.nn.Params4bit(
+                    val.to(compute_dt).cpu(),
+                    requires_grad=False, compress_statistics=True, quant_type="nf4",
+                )
+            else:
+                qmod = bnb.nn.Linear8bitLt(
+                    owner.in_features, owner.out_features, bias=has_bias, has_fp16_weights=False,
+                )
+                qmod.weight = bnb.nn.Int8Params(
+                    val.to(torch.float16).cpu(),
+                    requires_grad=False, has_fp16_weights=False,
+                )
+            if has_bias:
+                qmod.bias = nn.Parameter(owner.bias.data.to(compute_dt).cpu(), requires_grad=False)
+            parent_name, _, leaf = owner_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, leaf, qmod.to(target_dev))
+            del val
+            return
+        owner._parameters[attr] = nn.Parameter(val.to(device=target_dev, dtype=compute_dt), requires_grad=False)
+        del val
 
     def _get_norm0(name: str) -> Optional[torch.Tensor]:
         # Qwen3_5RMSNorm uses (1 + w), while llama.cpp stores the already-shifted (1 + w) tensor.
         val = _get(name)
-        return (val.float() - 1.0).to(dtype=dtype) if val is not None else None
+        return (val.float() - 1.0).to(dtype=compute_dt) if val is not None else None
+
+    v_ratio = n_val_heads // max(1, n_key_heads)
+
+    def _ungroup_v_rows(t: Optional[torch.Tensor], per_head: int) -> Optional[torch.Tensor]:
+        # llama.cpp stores GatedDeltaNet V-heads in tiled (r, n_key_heads) order; HF uses grouped (n_key_heads, r).
+        if t is None or v_ratio <= 1:
+            return t
+        return t.reshape(v_ratio, n_key_heads, per_head, *t.shape[1:]).transpose(0, 1).reshape(t.shape).contiguous()
+
+    def _ungroup_v_cols(t: Optional[torch.Tensor], per_head: int) -> Optional[torch.Tensor]:
+        if t is None or v_ratio <= 1:
+            return t
+        return t.reshape(t.shape[0], v_ratio, n_key_heads, per_head).transpose(1, 2).reshape(t.shape).contiguous()
+
+    def _ungroup_qkv(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if t is None or v_ratio <= 1:
+            return t
+        qk_dim = 2 * n_key_heads * key_dim
+        v_part = _ungroup_v_rows(t[qk_dim:], val_dim)
+        return torch.cat([t[:qk_dim], v_part], dim=0).contiguous()
 
     _put("model.embed_tokens.weight", _get("token_embd.weight"))
     _put("model.norm.weight", _get_norm0("output_norm.weight"))
     if "output.weight" in tensors:
         _put("lm_head.weight", _get("output.weight"))
-    elif "model.embed_tokens.weight" in state and "lm_head.weight" in state:
-        state["lm_head.weight"] = state["model.embed_tokens.weight"]
+    else:
+        model.lm_head.weight = model.model.embed_tokens.weight
 
     for i in range(n_layers):
         p = f"blk.{i}"
@@ -241,24 +314,30 @@ def load_qwen35_gguf(
             _put(f"{d}.self_attn.q_norm.weight", _get_norm0(f"{p}.attn_q_norm.weight"))
             _put(f"{d}.self_attn.k_norm.weight", _get_norm0(f"{p}.attn_k_norm.weight"))
         else:
-            _put(f"{d}.linear_attn.in_proj_qkv.weight", _get(f"{p}.attn_qkv.weight"))
-            _put(f"{d}.linear_attn.in_proj_z.weight", _get(f"{p}.attn_gate.weight"))
-            _put(f"{d}.linear_attn.out_proj.weight", _get(f"{p}.ssm_out.weight"))
-            _put(f"{d}.linear_attn.in_proj_b.weight", _get(f"{p}.ssm_beta.weight"))
-            _put(f"{d}.linear_attn.in_proj_a.weight", _get(f"{p}.ssm_alpha.weight"))
-            _put(f"{d}.linear_attn.conv1d.weight", _get(f"{p}.ssm_conv1d.weight"))
+            _put(f"{d}.linear_attn.in_proj_qkv.weight", _ungroup_qkv(_get(f"{p}.attn_qkv.weight")))
+            _put(f"{d}.linear_attn.in_proj_z.weight", _ungroup_v_rows(_get(f"{p}.attn_gate.weight"), val_dim))
+            _put(f"{d}.linear_attn.out_proj.weight", _ungroup_v_cols(_get(f"{p}.ssm_out.weight"), val_dim))
+            _put(f"{d}.linear_attn.in_proj_b.weight", _ungroup_v_rows(_get(f"{p}.ssm_beta.weight"), 1))
+            _put(f"{d}.linear_attn.in_proj_a.weight", _ungroup_v_rows(_get(f"{p}.ssm_alpha.weight"), 1))
+            _put(f"{d}.linear_attn.conv1d.weight", _ungroup_qkv(_get(f"{p}.ssm_conv1d.weight")))
             _put(f"{d}.linear_attn.norm.weight", _get(f"{p}.ssm_norm.weight"))
             dt = _get(f"{p}.ssm_dt.bias")
             if dt is None:
                 dt = _get(f"{p}.ssm_dt")
-            _put(f"{d}.linear_attn.dt_bias", dt)
+            _put(f"{d}.linear_attn.dt_bias", _ungroup_v_rows(dt, 1))
             ssm_a = _get(f"{p}.ssm_a")
             if ssm_a is not None:
                 # llama.cpp stores -exp(A_log); convert back to A_log when strictly negative.
                 if bool((ssm_a.float() < 0).all().item()):
-                    ssm_a = torch.log((-ssm_a.float()).clamp_min(1e-8)).to(dtype=dtype)
-                _put(f"{d}.linear_attn.A_log", ssm_a)
+                    ssm_a = torch.log((-ssm_a.float()).clamp_min(1e-8)).to(dtype=compute_dt)
+                _put(f"{d}.linear_attn.A_log", _ungroup_v_rows(ssm_a, 1))
 
-    model.load_state_dict(state, strict=False)
+    meta_left = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+    meta_bufs = [n for n, b in model.named_buffers() if b.device.type == "meta"]
+    if meta_left or meta_bufs:
+        raise RuntimeError(f"Unmaterialized meta tensors in Qwen3.5 GGUF: params={meta_left}, bufs={meta_bufs}")
     model.eval()
-    return model, tok
+    gc.collect()
+    if stream_cuda:
+        torch.cuda.empty_cache()
+    return model, tok, resolved_q

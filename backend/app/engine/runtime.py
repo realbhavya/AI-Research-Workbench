@@ -659,17 +659,12 @@ class ModelSession:
             gguf_arch = peek_gguf_arch(resolved_repo, resolved_gguf, self.local_files_only)
             if gguf_arch == "qwen35":
                 dt = model_kwargs.get("dtype", torch.float32)
-                model, tok = load_qwen35_gguf(
-                    resolved_repo, resolved_gguf, local_files_only=self.local_files_only, dtype=dt
+                model, tok, resolved_q = load_qwen35_gguf(
+                    resolved_repo, resolved_gguf, local_files_only=self.local_files_only,
+                    dtype=dt, quantization=self.quantization, device=self.device,
                 )
-                want_q = self.quantization if self.quantization in ("int4", "int8") else None
-                if want_q is None and self.quantization == "auto" and self.device == "cuda" and torch.cuda.is_available():
-                    est_bytes = sum(p.numel() for p in model.parameters()) * (2 if dt == torch.bfloat16 else 4)
-                    if est_bytes > 0.60 * torch.cuda.mem_get_info()[0]:
-                        want_q = "int4"
-                        self.quantization = "int4"
-                if want_q in ("int4", "int8"):
-                    _quantize_linear_layers_inplace(model, want_q, "cuda:0")
+                if resolved_q in ("int4", "int8"):
+                    self.quantization = resolved_q
                 self.tokenizer = self.base_tokenizer = tok
                 meta: Dict[str, Any] = {
                     "task": "causal_lm",
