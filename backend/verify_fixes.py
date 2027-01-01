@@ -1250,6 +1250,7 @@ _qcfg_g = Qwen3_5TextConfig(
     linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8,
     linear_value_head_dim=8, linear_conv_kernel_dim=4,
     layer_types=["linear_attention", "full_attention"],
+    tie_word_embeddings=True,
 )
 _qm = Qwen3_5ForCausalLM(_qcfg_g).eval()
 _gw = gguf.GGUFWriter(_gg_path, "qwen35")
@@ -1403,6 +1404,86 @@ assert _qut_m.lm_head.weight is not _qut_m.model.embed_tokens.weight, "expected 
 assert not torch.equal(_qut_m.lm_head.weight.detach().float().cpu(), _qut_m.model.embed_tokens.weight.detach().float().cpu())
 post("/models/q35_ut/infer", prompt="t2 t3")
 assert c.delete("/models/q35_ut").status_code == 200
+
+# Non-involution v_ratio=4 (n_key_heads=2, n_val_heads=8) exact logit-equality check
+from app.engine.gguf_qwen35 import load_qwen35_gguf as _load_q35
+torch.manual_seed(42)
+_qcfg4 = Qwen3_5TextConfig(
+    vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+    num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    linear_num_key_heads=2, linear_num_value_heads=8, linear_key_head_dim=8,
+    linear_value_head_dim=4, linear_conv_kernel_dim=4,
+    layer_types=["linear_attention", "full_attention"],
+    tie_word_embeddings=True,
+)
+_qcfg4._attn_implementation = "eager"
+_qm4 = Qwen3_5ForCausalLM(_qcfg4).float().eval()
+_ids4 = torch.tensor([[2, 3, 4, 5]])
+with torch.no_grad():
+    _ref4 = _qm4(_ids4).logits
+
+def _grp_to_tiled_rows(t, k_h, r, ph):
+    return t.reshape(k_h, r, ph, *t.shape[1:]).transpose(0, 1).reshape(t.shape).contiguous()
+
+def _grp_to_tiled_cols(t, k_h, r, ph):
+    return t.reshape(t.shape[0], k_h, r, ph).transpose(1, 2).reshape(t.shape).contiguous()
+
+def _grp_to_tiled_qkv(t):
+    qk = 2 * 2 * 8
+    return torch.cat([t[:qk], _grp_to_tiled_rows(t[qk:], 2, 4, 4)], dim=0).contiguous()
+
+_gg4_path = os.path.join(_gg_dir, "tiny-qwen35-vr4.gguf")
+_gw4 = gguf.GGUFWriter(_gg4_path, "qwen35")
+_gw4.add_block_count(2); _gw4.add_embedding_length(32); _gw4.add_feed_forward_length(64)
+_gw4.add_head_count(4); _gw4.add_head_count_kv(2); _gw4.add_key_length(8)
+_gw4.add_layer_norm_rms_eps(1e-6); _gw4.add_context_length(128); _gw4.add_rope_freq_base(10000.0)
+_gw4.add_uint32("qwen35.rope.dimension_count", 2)  # 2 / 8 = 0.25 default partial_rotary_factor
+_gw4.add_uint32("qwen35.ssm.conv_kernel", 4); _gw4.add_uint32("qwen35.ssm.state_size", 8)
+_gw4.add_uint32("qwen35.ssm.group_count", 2); _gw4.add_uint32("qwen35.ssm.time_step_rank", 8)
+_gw4.add_uint32("qwen35.ssm.inner_size", 32)
+_gw4.add_token_list([f"t{i}" for i in range(32)]); _gw4.add_string("tokenizer.ggml.model", "gpt2")
+_gw4.add_uint32("tokenizer.ggml.eos_token_id", 0); _gw4.add_uint32("tokenizer.ggml.bos_token_id", 1)
+_sd4 = _qm4.state_dict()
+_gw4.add_tensor("token_embd.weight", _sd4["model.embed_tokens.weight"].numpy())
+_gw4.add_tensor("output_norm.weight", _sd4["model.norm.weight"].numpy() + 1.0)
+for _i in range(2):
+    _gw4.add_tensor(f"blk.{_i}.attn_norm.weight", _sd4[f"model.layers.{_i}.input_layernorm.weight"].numpy() + 1.0)
+    _gw4.add_tensor(f"blk.{_i}.post_attention_norm.weight", _sd4[f"model.layers.{_i}.post_attention_layernorm.weight"].numpy() + 1.0)
+    _gw4.add_tensor(f"blk.{_i}.ffn_gate.weight", _sd4[f"model.layers.{_i}.mlp.gate_proj.weight"].numpy())
+    _gw4.add_tensor(f"blk.{_i}.ffn_up.weight", _sd4[f"model.layers.{_i}.mlp.up_proj.weight"].numpy())
+    _gw4.add_tensor(f"blk.{_i}.ffn_down.weight", _sd4[f"model.layers.{_i}.mlp.down_proj.weight"].numpy())
+    if _i == 1:
+        _gw4.add_tensor(f"blk.{_i}.attn_q.weight", _sd4[f"model.layers.{_i}.self_attn.q_proj.weight"].numpy())
+        _gw4.add_tensor(f"blk.{_i}.attn_k.weight", _sd4[f"model.layers.{_i}.self_attn.k_proj.weight"].numpy())
+        _gw4.add_tensor(f"blk.{_i}.attn_v.weight", _sd4[f"model.layers.{_i}.self_attn.v_proj.weight"].numpy())
+        _gw4.add_tensor(f"blk.{_i}.attn_output.weight", _sd4[f"model.layers.{_i}.self_attn.o_proj.weight"].numpy())
+        _gw4.add_tensor(f"blk.{_i}.attn_q_norm.weight", _sd4[f"model.layers.{_i}.self_attn.q_norm.weight"].numpy() + 1.0)
+        _gw4.add_tensor(f"blk.{_i}.attn_k_norm.weight", _sd4[f"model.layers.{_i}.self_attn.k_norm.weight"].numpy() + 1.0)
+    else:
+        _gw4.add_tensor(f"blk.{_i}.attn_qkv.weight", _grp_to_tiled_qkv(_sd4[f"model.layers.{_i}.linear_attn.in_proj_qkv.weight"]).numpy())
+        _gw4.add_tensor(f"blk.{_i}.attn_gate.weight", _grp_to_tiled_rows(_sd4[f"model.layers.{_i}.linear_attn.in_proj_z.weight"], 2, 4, 4).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_out.weight", _grp_to_tiled_cols(_sd4[f"model.layers.{_i}.linear_attn.out_proj.weight"], 2, 4, 4).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_beta.weight", _grp_to_tiled_rows(_sd4[f"model.layers.{_i}.linear_attn.in_proj_b.weight"], 2, 4, 1).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_alpha.weight", _grp_to_tiled_rows(_sd4[f"model.layers.{_i}.linear_attn.in_proj_a.weight"], 2, 4, 1).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_conv1d.weight", _grp_to_tiled_qkv(_sd4[f"model.layers.{_i}.linear_attn.conv1d.weight"].squeeze(1)).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_norm.weight", _sd4[f"model.layers.{_i}.linear_attn.norm.weight"].numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_dt.bias", _grp_to_tiled_rows(_sd4[f"model.layers.{_i}.linear_attn.dt_bias"], 2, 4, 1).numpy())
+        _gw4.add_tensor(f"blk.{_i}.ssm_a", (-torch.exp(_grp_to_tiled_rows(_sd4[f"model.layers.{_i}.linear_attn.A_log"], 2, 4, 1))).numpy())
+_gw4.write_header_to_file(); _gw4.write_kv_data_to_file(); _gw4.write_tensors_to_file(); _gw4.close()
+_m4, _, _ = _load_q35(_gg_dir, "tiny-qwen35-vr4.gguf", local_files_only=True, dtype=torch.float32, device="cpu")
+with torch.no_grad():
+    _got4 = _m4(_ids4).logits
+assert torch.allclose(_got4, _ref4, atol=1e-4), f"v_ratio=4 max diff={( _got4 - _ref4).abs().max().item()}"
+
+# Streaming device_map='auto' hybrid GPU+CPU spill test on CUDA
+if torch.cuda.is_available():
+    _ms, _, _rq = _load_q35(_gg_dir, "tiny-qwen35.gguf", local_files_only=True, quantization="int4", device="cuda", device_map="auto", _gpu_block_budget=1)
+    assert _rq == "int4" and _ms.hf_device_map["model.layers.0"] == 0 and _ms.hf_device_map["model.layers.1"] == "cpu", _ms.hf_device_map
+    assert _ms.model.layers[0].mlp.down_proj.__class__.__name__ == "Linear4bit"
+    assert _ms.model.layers[1].mlp.down_proj.__class__.__name__ == "Linear"
+    with torch.no_grad():
+        _out_s = _ms(_ids4.to("cuda")).logits
+    assert _out_s.shape == (1, 4, 32) and torch.isfinite(_out_s).all()
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("ALL FIX CHECKS PASSED")

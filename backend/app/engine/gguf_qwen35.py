@@ -128,6 +128,8 @@ def load_qwen35_gguf(
     dtype: torch.dtype = torch.bfloat16,
     quantization: Optional[str] = None,
     device: str = "cpu",
+    device_map: str = "single",
+    _gpu_block_budget: Optional[int] = None,
 ) -> Tuple[nn.Module, Any, Optional[str]]:
     """Streams a Qwen3.5 GGUF file onto a meta-device `Qwen3_5ForCausalLM` (direct int4/int8 on CUDA)."""
     import gc
@@ -215,7 +217,7 @@ def load_qwen35_gguf(
         arr = gguf.dequantize(t.data, t.tensor_type)
         return torch.from_numpy(arr.copy()).to(dtype=compute_dt)
 
-    def _put(dst: str, val: Optional[torch.Tensor]) -> None:
+    def _put(dst: str, val: Optional[torch.Tensor], dev_override: Optional[str] = None) -> None:
         if val is None:
             return
         owner_name, _, attr = dst.rpartition(".")
@@ -237,7 +239,9 @@ def load_qwen35_gguf(
             raise ValueError(
                 f"GGUF shape mismatch for '{dst}': expected {tuple(target.shape)}, got {tuple(val.shape)}."
             )
-        if stream_cuda and attr == "weight" and isinstance(owner, nn.Linear) and owner_name != "lm_head":
+        put_dev = dev_override or target_dev
+        use_q = stream_cuda and put_dev.startswith("cuda")
+        if use_q and attr == "weight" and isinstance(owner, nn.Linear) and owner_name != "lm_head":
             has_bias = owner.bias is not None and owner.bias.device.type != "meta"
             if resolved_q == "int4":
                 qmod: nn.Module = bnb.nn.Linear4bit(
@@ -260,10 +264,10 @@ def load_qwen35_gguf(
                 qmod.bias = nn.Parameter(owner.bias.data.to(compute_dt).cpu(), requires_grad=False)
             parent_name, _, leaf = owner_name.rpartition(".")
             parent = model.get_submodule(parent_name) if parent_name else model
-            setattr(parent, leaf, qmod.to(target_dev))
+            setattr(parent, leaf, qmod.to(put_dev))
             del val
             return
-        owner._parameters[attr] = nn.Parameter(val.to(device=target_dev, dtype=compute_dt), requires_grad=False)
+        owner._parameters[attr] = nn.Parameter(val.to(device=put_dev, dtype=compute_dt), requires_grad=False)
         del val
 
     def _get_norm0(name: str) -> Optional[torch.Tensor]:
@@ -298,39 +302,78 @@ def load_qwen35_gguf(
     else:
         model.lm_head.weight = model.model.embed_tokens.weight
 
+    block_devices: Dict[int, str] = {}
+    allow_spill = stream_cuda and device_map == "auto"
+    spilled = False
+
     for i in range(n_layers):
+        block_dev = target_dev
+        if allow_spill:
+            over_budget = _gpu_block_budget is not None and i >= _gpu_block_budget
+            low_vram = torch.cuda.mem_get_info()[0] < 750 * 1024 * 1024
+            if spilled or over_budget or low_vram:
+                block_dev = "cpu"
+                spilled = True
+        block_devices[i] = block_dev
         p = f"blk.{i}"
         d = f"model.layers.{i}"
-        _put(f"{d}.input_layernorm.weight", _get_norm0(f"{p}.attn_norm.weight"))
-        _put(f"{d}.post_attention_layernorm.weight", _get_norm0(f"{p}.post_attention_norm.weight"))
-        _put(f"{d}.mlp.gate_proj.weight", _get(f"{p}.ffn_gate.weight"))
-        _put(f"{d}.mlp.up_proj.weight", _get(f"{p}.ffn_up.weight"))
-        _put(f"{d}.mlp.down_proj.weight", _get(f"{p}.ffn_down.weight"))
+        _put(f"{d}.input_layernorm.weight", _get_norm0(f"{p}.attn_norm.weight"), block_dev)
+        _put(f"{d}.post_attention_layernorm.weight", _get_norm0(f"{p}.post_attention_norm.weight"), block_dev)
+        _put(f"{d}.mlp.gate_proj.weight", _get(f"{p}.ffn_gate.weight"), block_dev)
+        _put(f"{d}.mlp.up_proj.weight", _get(f"{p}.ffn_up.weight"), block_dev)
+        _put(f"{d}.mlp.down_proj.weight", _get(f"{p}.ffn_down.weight"), block_dev)
         if layer_types[i] == "full_attention":
-            _put(f"{d}.self_attn.q_proj.weight", _get(f"{p}.attn_q.weight"))
-            _put(f"{d}.self_attn.k_proj.weight", _get(f"{p}.attn_k.weight"))
-            _put(f"{d}.self_attn.v_proj.weight", _get(f"{p}.attn_v.weight"))
-            _put(f"{d}.self_attn.o_proj.weight", _get(f"{p}.attn_output.weight"))
-            _put(f"{d}.self_attn.q_norm.weight", _get_norm0(f"{p}.attn_q_norm.weight"))
-            _put(f"{d}.self_attn.k_norm.weight", _get_norm0(f"{p}.attn_k_norm.weight"))
+            _put(f"{d}.self_attn.q_proj.weight", _get(f"{p}.attn_q.weight"), block_dev)
+            _put(f"{d}.self_attn.k_proj.weight", _get(f"{p}.attn_k.weight"), block_dev)
+            _put(f"{d}.self_attn.v_proj.weight", _get(f"{p}.attn_v.weight"), block_dev)
+            _put(f"{d}.self_attn.o_proj.weight", _get(f"{p}.attn_output.weight"), block_dev)
+            _put(f"{d}.self_attn.q_norm.weight", _get_norm0(f"{p}.attn_q_norm.weight"), block_dev)
+            _put(f"{d}.self_attn.k_norm.weight", _get_norm0(f"{p}.attn_k_norm.weight"), block_dev)
         else:
-            _put(f"{d}.linear_attn.in_proj_qkv.weight", _ungroup_qkv(_get(f"{p}.attn_qkv.weight")))
-            _put(f"{d}.linear_attn.in_proj_z.weight", _ungroup_v_rows(_get(f"{p}.attn_gate.weight"), val_dim))
-            _put(f"{d}.linear_attn.out_proj.weight", _ungroup_v_cols(_get(f"{p}.ssm_out.weight"), val_dim))
-            _put(f"{d}.linear_attn.in_proj_b.weight", _ungroup_v_rows(_get(f"{p}.ssm_beta.weight"), 1))
-            _put(f"{d}.linear_attn.in_proj_a.weight", _ungroup_v_rows(_get(f"{p}.ssm_alpha.weight"), 1))
-            _put(f"{d}.linear_attn.conv1d.weight", _ungroup_qkv(_get(f"{p}.ssm_conv1d.weight")))
-            _put(f"{d}.linear_attn.norm.weight", _get(f"{p}.ssm_norm.weight"))
+            _put(f"{d}.linear_attn.in_proj_qkv.weight", _ungroup_qkv(_get(f"{p}.attn_qkv.weight")), block_dev)
+            _put(f"{d}.linear_attn.in_proj_z.weight", _ungroup_v_rows(_get(f"{p}.attn_gate.weight"), val_dim), block_dev)
+            _put(f"{d}.linear_attn.out_proj.weight", _ungroup_v_cols(_get(f"{p}.ssm_out.weight"), val_dim), block_dev)
+            _put(f"{d}.linear_attn.in_proj_b.weight", _ungroup_v_rows(_get(f"{p}.ssm_beta.weight"), 1), block_dev)
+            _put(f"{d}.linear_attn.in_proj_a.weight", _ungroup_v_rows(_get(f"{p}.ssm_alpha.weight"), 1), block_dev)
+            _put(f"{d}.linear_attn.conv1d.weight", _ungroup_qkv(_get(f"{p}.ssm_conv1d.weight")), block_dev)
+            _put(f"{d}.linear_attn.norm.weight", _get(f"{p}.ssm_norm.weight"), block_dev)
             dt = _get(f"{p}.ssm_dt.bias")
             if dt is None:
                 dt = _get(f"{p}.ssm_dt")
-            _put(f"{d}.linear_attn.dt_bias", _ungroup_v_rows(dt, 1))
+            _put(f"{d}.linear_attn.dt_bias", _ungroup_v_rows(dt, 1), block_dev)
             ssm_a = _get(f"{p}.ssm_a")
             if ssm_a is not None:
                 # llama.cpp stores -exp(A_log); convert back to A_log when strictly negative.
                 if bool((ssm_a.float() < 0).all().item()):
                     ssm_a = torch.log((-ssm_a.float()).clamp_min(1e-8)).to(dtype=compute_dt)
-                _put(f"{d}.linear_attn.A_log", _ungroup_v_rows(ssm_a, 1))
+                _put(f"{d}.linear_attn.A_log", _ungroup_v_rows(ssm_a, 1), block_dev)
+
+    if spilled:
+        def _move_obj(obj: Any, dev: str) -> Any:
+            if isinstance(obj, torch.Tensor):
+                return obj if str(obj.device) == dev else obj.to(dev)
+            if isinstance(obj, tuple):
+                return tuple(_move_obj(x, dev) for x in obj)
+            if isinstance(obj, list):
+                return [_move_obj(x, dev) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _move_obj(v, dev) for k, v in obj.items()}
+            return obj
+
+        def _make_dev_hook(dev: str):
+            def _pre(_m: nn.Module, args: Any, kwargs: Any):
+                return _move_obj(args, dev), _move_obj(kwargs, dev)
+            return _pre
+
+        for i, bdev in block_devices.items():
+            model.model.layers[i].register_forward_pre_hook(_make_dev_hook(bdev), with_kwargs=True)
+        model.model.norm.register_forward_pre_hook(_make_dev_hook(target_dev), with_kwargs=True)
+        model.hf_device_map = {
+            "model.embed_tokens": 0,
+            **{f"model.layers.{i}": (0 if d.startswith("cuda") else "cpu") for i, d in block_devices.items()},
+            "model.norm": 0,
+            "lm_head": 0,
+        }
 
     meta_left = [n for n, p in model.named_parameters() if p.device.type == "meta"]
     meta_bufs = [n for n, b in model.named_buffers() if b.device.type == "meta"]

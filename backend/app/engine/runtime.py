@@ -662,6 +662,7 @@ class ModelSession:
                 model, tok, resolved_q = load_qwen35_gguf(
                     resolved_repo, resolved_gguf, local_files_only=self.local_files_only,
                     dtype=dt, quantization=self.quantization, device=self.device,
+                    device_map=self.device_map,
                 )
                 if resolved_q in ("int4", "int8"):
                     self.quantization = resolved_q
