@@ -1480,9 +1480,9 @@ if torch.cuda.is_available():
     _ms, _, _rq = _load_q35(_gg_dir, "tiny-qwen35.gguf", local_files_only=True, quantization="int4", device="cuda", device_map="auto", _gpu_block_budget=1)
     assert _rq == "int4" and _ms.hf_device_map["model.layers.0"] == 0 and _ms.hf_device_map["model.layers.1"] == "cpu", _ms.hf_device_map
     assert _ms.model.layers[0].mlp.down_proj.__class__.__name__ == "Linear4bit"
-    assert _ms.model.layers[1].mlp.down_proj.__class__.__name__ == "Linear"
+    assert _ms.model.layers[1].mlp.down_proj.__class__.__name__ == "_Int8CPULinear"
     with torch.no_grad():
-        _out_s = _ms(_ids4.to("cuda")).logits
+        _out_s = _ms(_ids4).logits
     assert _out_s.shape == (1, 4, 32) and torch.isfinite(_out_s).all()
 
 shutil.rmtree(TMP, ignore_errors=True)

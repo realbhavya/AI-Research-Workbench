@@ -10,6 +10,30 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+
+class _Int8CPULinear(nn.Module):
+    """Compact per-row int8 linear layer for CPU-spilled blocks (~1 byte/param instead of 2 bytes BF16)."""
+
+    def __init__(self, qweight: torch.Tensor, scale: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
+        super().__init__()
+        self.out_features, self.in_features = int(qweight.shape[0]), int(qweight.shape[1])
+        self.register_buffer("qweight", qweight)
+        self.register_buffer("scale", scale)
+        self.register_buffer("bias", bias)
+
+    @classmethod
+    def from_tensor(cls, w_fp: torch.Tensor, bias: Optional[torch.Tensor] = None) -> "_Int8CPULinear":
+        wf = w_fp.detach().float()
+        s = wf.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127.0
+        q = torch.round(wf / s).clamp(-127, 127).to(torch.int8).contiguous()
+        return cls(q, s.contiguous(), bias.detach().clone() if bias is not None else None)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = (self.qweight.float() * self.scale).to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
 
 
 def _field(reader: Any, key: str, default: Any = None) -> Any:
@@ -179,7 +203,15 @@ def load_qwen35_gguf(
             resolved_q = "int4"
 
     stream_cuda = resolved_q in ("int4", "int8") and str(device).startswith("cuda") and torch.cuda.is_available()
+    allow_spill = stream_cuda and device_map == "auto"
+    offload_io = False
+    if allow_spill:
+        free_vram = torch.cuda.mem_get_info()[0]
+        io_elems = sum(math.prod(int(x) for x in t.shape) for t in reader.tensors if t.name in ("token_embd.weight", "output.weight"))
+        body_elems = sum(math.prod(int(x) for x in t.shape) for t in reader.tensors if t.name not in ("token_embd.weight", "output.weight"))
+        offload_io = (io_elems * 2 + body_elems * 0.6 > 0.85 * free_vram) or (_gpu_block_budget is not None)
     target_dev = "cuda:0" if stream_cuda else "cpu"
+    io_dev = "cpu" if offload_io else target_dev
     compute_dt = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if stream_cuda else dtype
 
     cfg = Qwen3_5TextConfig(
@@ -204,7 +236,7 @@ def load_qwen35_gguf(
     cfg._attn_implementation = "eager"
     with torch.device("meta"):
         model = Qwen3_5ForCausalLM(cfg)
-    model.model.rotary_emb = type(model.model.rotary_emb)(cfg).to(target_dev)
+    model.model.rotary_emb = type(model.model.rotary_emb)(cfg).to(io_dev)
 
     bnb = None
     if stream_cuda:
@@ -215,7 +247,11 @@ def load_qwen35_gguf(
         if t is None:
             return None
         arr = gguf.dequantize(t.data, t.tensor_type)
-        return torch.from_numpy(arr.copy()).to(dtype=compute_dt)
+        if not arr.flags.writeable:
+            arr = arr.copy()
+        out = torch.from_numpy(arr).to(dtype=compute_dt)
+        del arr
+        return out
 
     def _put(dst: str, val: Optional[torch.Tensor], dev_override: Optional[str] = None) -> None:
         if val is None:
@@ -241,6 +277,15 @@ def load_qwen35_gguf(
             )
         put_dev = dev_override or target_dev
         use_q = stream_cuda and put_dev.startswith("cuda")
+        use_cpu_i8 = offload_io and put_dev == "cpu" and attr == "weight" and isinstance(owner, nn.Linear)
+        if use_cpu_i8:
+            has_bias = owner.bias is not None and owner.bias.device.type != "meta"
+            qmod_cpu = _Int8CPULinear.from_tensor(val, owner.bias.data if has_bias else None)
+            parent_name, _, leaf = owner_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, leaf, qmod_cpu)
+            del val
+            return
         if use_q and attr == "weight" and isinstance(owner, nn.Linear) and owner_name != "lm_head":
             has_bias = owner.bias is not None and owner.bias.device.type != "meta"
             if resolved_q == "int4":
@@ -295,15 +340,14 @@ def load_qwen35_gguf(
         v_part = _ungroup_v_rows(t[qk_dim:], val_dim)
         return torch.cat([t[:qk_dim], v_part], dim=0).contiguous()
 
-    _put("model.embed_tokens.weight", _get("token_embd.weight"))
-    _put("model.norm.weight", _get_norm0("output_norm.weight"))
+    _put("model.embed_tokens.weight", _get("token_embd.weight"), io_dev)
+    _put("model.norm.weight", _get_norm0("output_norm.weight"), io_dev)
     if "output.weight" in tensors:
-        _put("lm_head.weight", _get("output.weight"))
+        _put("lm_head.weight", _get("output.weight"), io_dev)
     else:
         model.lm_head.weight = model.model.embed_tokens.weight
 
     block_devices: Dict[int, str] = {}
-    allow_spill = stream_cuda and device_map == "auto"
     spilled = False
 
     for i in range(n_layers):
@@ -347,8 +391,10 @@ def load_qwen35_gguf(
                 if bool((ssm_a.float() < 0).all().item()):
                     ssm_a = torch.log((-ssm_a.float()).clamp_min(1e-8)).to(dtype=compute_dt)
                 _put(f"{d}.linear_attn.A_log", _ungroup_v_rows(ssm_a, 1), block_dev)
+        if block_dev == "cpu":
+            gc.collect()
 
-    if spilled:
+    if spilled or offload_io:
         def _move_obj(obj: Any, dev: str) -> Any:
             if isinstance(obj, torch.Tensor):
                 return obj if str(obj.device) == dev else obj.to(dev)
@@ -367,12 +413,13 @@ def load_qwen35_gguf(
 
         for i, bdev in block_devices.items():
             model.model.layers[i].register_forward_pre_hook(_make_dev_hook(bdev), with_kwargs=True)
-        model.model.norm.register_forward_pre_hook(_make_dev_hook(target_dev), with_kwargs=True)
+        model.model.norm.register_forward_pre_hook(_make_dev_hook(io_dev), with_kwargs=True)
+        io_tag: Any = "cpu" if offload_io else 0
         model.hf_device_map = {
-            "model.embed_tokens": 0,
+            "model.embed_tokens": io_tag,
             **{f"model.layers.{i}": (0 if d.startswith("cuda") else "cpu") for i, d in block_devices.items()},
-            "model.norm": 0,
-            "lm_head": 0,
+            "model.norm": io_tag,
+            "lm_head": io_tag,
         }
 
     meta_left = [n for n, p in model.named_parameters() if p.device.type == "meta"]
