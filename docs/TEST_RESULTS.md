@@ -4,7 +4,7 @@
   <img alt="QA Audit" src="https://img.shields.io/badge/QA%20Audit-138%20PASS%20%7C%2011%20WARN%20%7C%203%20FAIL-brightgreen">
   <img alt="Post-Fix" src="https://img.shields.io/badge/Post--Fix-0%20Open%20P0%2FP1%20Bugs-blue">
   <img alt="MCP Tools" src="https://img.shields.io/badge/MCP%20Tools-87%20Verified-6E56CF">
-  <img alt="Model Types" src="https://img.shields.io/badge/Model%20Types-5%2B%20Tested-orange">
+  <img alt="Models" src="https://img.shields.io/badge/Models-11%20Live%20%7C%2014%20HF%20Families-orange">
   <img alt="GPU" src="https://img.shields.io/badge/GPU-RTX%203060%206%20GB-76B900?logo=nvidia&logoColor=white">
 </p>
 
@@ -24,6 +24,7 @@ Comprehensive independent QA audit, live browser verification, feature benchmark
   - [Universal Directional Ablation (Abliteration)](#universal-directional-ablation-abliteration)
   - [4-bit NF4 vs BF16 vs GGUF Loading](#4-bit-nf4-vs-bf16-vs-gguf-loading)
 - [Defects Discovered & Resolved Register](#defects-discovered--resolved-register)
+- [Post-Audit Limitation Removal Verification](#post-audit-limitation-removal-verification)
 - [Reproducibility](#reproducibility)
 
 ---
@@ -46,11 +47,16 @@ Comprehensive independent QA audit, live browser verification, feature benchmark
 | `xor_mlp` | Built-in (CPU) | `FP32` | Toy MLP (`2→6→6→1`) | Non-LM surgery, dormancy, branches, presets, code editor, precision, export, Graph ensemble, Tier 3 ablation |
 | `mod_add_mlp` | Built-in (CPU) | `FP32` | Toy MLP (`10→16→16→5`) | Multiclass loading & cross-model comparison |
 | `gpt2` | HF safetensors (CUDA) | `BF16` (writable) | `hf_gpt2` (`Conv1D`, 12 blocks) | Full surgery, head/block edits, widen/layout/resize, ROME-lite fact edit, LoRA, Tracer, `Find Input`, `Abliterate` hook/weights+embeddings, export |
-| `Qwen/Qwen2.5-0.5B` | HF safetensors (CUDA) | `INT4` NF4 (`bitsandbytes`) | `hf_qwen2` (24 blocks) | 4-bit NF4 VRAM benchmark, `Find Input`, live **4-bit NF4 weight bake** (`q05_bake`) |
-| `Qwen/Qwen2.5-1.5B-Instruct-GGUF` | HF GGUF `q4_k_m` (CUDA) | `BF16` dequantized | `hf_qwen2` (28 blocks) | Native PyTorch GGUF loading, inference, `Find Input` |
+| `Qwen/Qwen2.5-0.5B` | HF safetensors (CUDA) | `INT4` NF4 & `INT8` (`Linear8bitLt`, `bitsandbytes`) | `hf_qwen2` (24 blocks) | 4-bit NF4 VRAM benchmark, `Find Input`, live **4-bit NF4 weight bake** (`q05_bake`), and live **`int8` verification** (`state.CB`/`SCB` readback fix, MEMIT, circuit, abliterate bake, widen, layout) |
+| `Qwen/Qwen2.5-1.5B-Instruct-GGUF` | HF GGUF `q4_k_m` (CUDA) | `BF16` & in-place `INT4` NF4 | `hf_qwen2` (28 blocks) | Native PyTorch GGUF loading, inference, `Find Input`, and in-place `int4` quantization (`1,546.6 MB`, 2.2× smaller, neuron circuit & layout) |
 | `Qwen/Qwen3.5-2B` | HF safetensors (CUDA) | `INT4` NF4 (`bitsandbytes`) | `hf_qwen3_5_text` (24 hybrid: 18 Gated DeltaNet + 6 full attention) | Primary live 2B hybrid VLM test: blocks, head surgery, DeltaNet skip, patching, steering, LoRA, SAE, `Find Input`, `Abliterate`, live Chrome UI QA |
 | `huihui-ai/Huihui-Qwen3.5-2B-abliterated` | HF safetensors (CUDA) | `INT4` NF4 (`bitsandbytes`) | `hf_qwen3_5_text` (24 hybrid blocks) | Uncensored twin verification: generation, blocks, logit lens, LoRA teach, `Find Input` |
+| `unsloth/Qwen3.5-0.8B-GGUF` | HF GGUF `Q4_K_M` (CUDA) | `INT4` NF4 & `BF16` | `hf_qwen3_5_text` (24 hybrid blocks) | Streaming native `qwen35` GGUF loader (`738.2/766.0 MB` `int4` vs `1,459 MB` BF16), `' Paris'` #3, 6 eager attn layers, `abliterate` |
+| `unsloth/Qwen3.5-2B-GGUF` | HF GGUF `Q4_K_M` (CUDA) | `auto → INT4` NF4 | `hf_qwen3_5_text` (24 hybrid blocks) | Streaming native `qwen35` GGUF (`1,646.8/1,664.0 MB`), `' Paris'` #1 (`41.7%`), `abliterate`, neuron circuit (`50%` vs `0%` random) |
+| `unsloth/Qwen3.5-4B-GGUF` | HF GGUF `Q4_K_M` (CUDA) | `auto → INT4` NF4 | `hf_qwen3_5_text` (32 hybrid blocks, `v_ratio=2`) | Streaming native `qwen35` GGUF (`3,015.3/3,196.0 MB`), `' Paris'` #1 (`56.1%`), 8 eager attn layers, neuron circuit (`100%` vs `0%` random) |
+| `unsloth/Qwen3.5-9B-GGUF` | HF GGUF `Q3_K_M` (CUDA+CPU) | `auto → INT4` + `device_map="auto"` CPU I/O offload + `_Int8CPULinear` | `hf_qwen3_5_text` (32 hybrid blocks, untied `output.weight`) | All `32/32` blocks in `int4` on 6 GB GPU (`3,410.3/3,500.0 MB`), `' Paris'` #1 (`59.3%`), `generate`, `trace`, `abliterate` |
 | `Qwen3_5ForConditionalGeneration` (tiny) | Synthetic (CPU) | `FP32` | Hybrid DeltaNet + Attention VLM (4 blocks) | Unit verification for `llm.build(lora)`, `llm.resize(mlp=96)`, and `abliterate` scan/hook/weight-bake |
+| `14-Family HF Synthetic Matrix` | Synthetic (CPU) | `FP32` | `gpt2`, `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `gemma2`, `gemma3`, `phi3`, `gpt_neox`, `opt`, `starcoder2`, `falcon` | Structural checks (`find_blocks`, `sizes`, `lora` build `14/14`; `mlp_layers` `12/12` non-MoE/non-Falcon) |
 
 ---
 
@@ -59,9 +65,9 @@ Comprehensive independent QA audit, live browser verification, feature benchmark
 ```mermaid
 flowchart LR
     A["Static & Contract Audit<br/>compileall · AST · strict tsc · OpenAPI"] --> B["Automated Regression<br/>verify_fixes.py · verify_mcp.py · npm build"]
-    B --> C["Independent QA Suites 1–8<br/>Multi-Model REST API (5+ models)"]
-    C --> D["Suite 9 Live Chrome UI<br/>DevTools Network + Console + Visual"]
-    D --> E["Fix Pass + Re-Verification<br/>0 Open P0/P1 · 0 App HTTP 4xx/5xx"]
+    B --> C["Independent QA Suites 1–8<br/>Multi-Model REST API (11 live models + 14 HF families)"]
+    C --> D["Suite 9 Live Chrome & Playwright DOM UI<br/>DevTools Network + Console + Visual"]
+    D --> E["Fix + Limitation-Removal Pass<br/>0 Open P0/P1 · 0 App HTTP 4xx/5xx"]
 ```
 
 ---
@@ -87,12 +93,13 @@ flowchart LR
 
 | Check | Command / Target | Result | Time |
 | :--- | :--- | :--- | :---: |
-| **Backend regression suite** | `backend\.venv\Scripts\python.exe backend\verify_fixes.py` | **PASS** — `ALL FIX CHECKS PASSED` (covers GPT-2, Llama, `xor_mlp`, `cnn_shapes`, `Find Input`, GGUF guards, `capabilities`, universal `Abliterate`, `DELETE /graphs/{id}`) | `3m 45s` |
+| **Backend regression suite** | `backend\.venv\Scripts\python.exe backend\verify_fixes.py` | **PASS** — `ALL FIX CHECKS PASSED` (14-arch HF matrix, `int4`/`int8` unlock, MEMIT `spread_layers`, `qwen35` GGUF `v_ratio=4` & `_Int8CPULinear` spill, GPU locks, circuit presets, `Find Input`, `Abliterate`, `DELETE /graphs/{id}`) | `3m 31s` |
 | **MCP end-to-end suite** | `backend\.venv\Scripts\python.exe backend\verify_mcp.py` | **PASS** — `87 tools`, `ALL MCP CHECKS PASSED` | `13–15s` |
 | **Python bytecode compile** | `python -m compileall -q backend\app backend\mcp_server.py backend\verify_*.py` | **PASS** — exit `0` | `<1s` |
 | **AST static & import audit** | 25 Python files (undefined names, dup defs, bare `except:`, mutable defaults, imports) | **PASS** — `0` issues (after fixing missing `Optional` import in `llm.py`) | `<1s` |
 | **Strict TypeScript check** | `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` | **PASS** — exit `0`, `0` errors, `0` unused symbols (after removing unused `React` in `App.tsx`) | `<2s` |
-| **Frontend production build** | `npm run build` (`tsc --noEmit && vite build`) | **PASS** — `dist/assets/index-*.js` (`572.89 kB`) | `1.00–1.02s` |
+| **Frontend production build** | `npm run build` (`tsc --noEmit && vite build`) | **PASS** — clean Vite bundle | `1.02s` |
+| **Playwright DOM & UI check** | `Circuit prompts` preset flow on `q25_05_nf4` (`Tracer → 5 · SAE & Circuit`) | **PASS** — `rows=3→8`, `scrollHeight=139 == clientHeight=139`, `0` console/HTTP errors | — |
 | **OpenAPI ↔ `api.ts` contract** | 61 typed calls vs 87 OpenAPI routes | **PASS** — `0` mismatches | `<1s` |
 | **Synthetic Qwen3.5 VLM checks** | `llm.build(lora)`, `llm.resize(mlp=96)`, `abliterate` scan/hook/weights | **PASS** — `['0_mlp','1_mlp','2_mlp','3_attn','3_mlp']`, `mlp=96`, orthogonality residual `0.0` | `12–22s` |
 
@@ -264,10 +271,17 @@ Clean Round-6 regression & unseen benchmarks (greedy decode → re-tokenize → 
 | Model | Format | Load Time | VRAM Used (PyTorch / Total) | Writable Weights? |
 | :--- | :--- | :---: | :---: | :---: |
 | `Qwen/Qwen2.5-0.5B` | `BF16` safetensors | — | `~950 MB` model | Yes (full edits) |
-| `Qwen/Qwen2.5-0.5B` | `INT4` NF4 (`bitsandbytes`) | `6.67 s` | **`436 MB`** model | Hooks / LoRA / SAE / `Find Input` / `Abliterate` (bake w/ warning) |
+| `Qwen/Qwen2.5-0.5B` | `INT4` NF4 (`bitsandbytes`) | `6.67 s` | **`436 MB`** model | Yes (in-place dequant/re-quant for edits, widen, layout reorder/delete, fact edit, abliterate + hooks, LoRA, SAE, neuron circuits; reload to revert) |
+| `Qwen/Qwen2.5-0.5B` | `INT8` (`Linear8bitLt`, `bitsandbytes`) | — | — | Yes (in-place dequant/re-quant for edits, widen, layout reorder/delete, fact edit, abliterate + hooks, LoRA, SAE, neuron circuits; reload to revert) |
 | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` | `q4_k_m` → `BF16` | `26–97.8 s` | `3,391 MB` / `4,179 MB` | Yes (BF16) |
-| `Qwen/Qwen3.5-2B` | `INT4` NF4 (`bitsandbytes`) | `8.63–11.76 s` | **`2,044–2,477 MB`** total | Hooks / LoRA / SAE / `Find Input` / `Abliterate` (bake w/ warning) |
-| `Huihui-Qwen3.5-2B-abliterated` | `INT4` NF4 (`bitsandbytes`) | `6.40 s` | `2,868 MB` total | Hooks / LoRA / SAE / `Find Input` / `Abliterate` (bake w/ warning) |
+| `Qwen/Qwen2.5-1.5B-Instruct-GGUF` | `q4_k_m` → `INT4` NF4 (in-place) | — | **`1,546.6 / 1,554.0 MB`** (2.2× smaller) | Yes (in-place dequant/re-quant; reload to revert) |
+| `Qwen/Qwen3.5-2B` | `INT4` NF4 (`bitsandbytes`) | `8.63–11.76 s` | **`2,044–2,477 MB`** total | Yes (in-place dequant/re-quant for edits, widen, layout reorder/delete, fact edit, abliterate + hooks, LoRA, SAE, neuron circuits; reload to revert) |
+| `Huihui-Qwen3.5-2B-abliterated` | `INT4` NF4 (`bitsandbytes`) | `6.40 s` | `2,868 MB` total | Yes (in-place dequant/re-quant for edits, widen, layout reorder/delete, fact edit, abliterate + hooks, LoRA, SAE, neuron circuits; reload to revert) |
+| `unsloth/Qwen3.5-0.8B-GGUF` | `Q4_K_M` → `BF16` | — | `1,459 MB` | Yes (BF16) |
+| `unsloth/Qwen3.5-0.8B-GGUF` | `Q4_K_M` → `INT4` NF4 (streaming) | `59.17 s` | **`738.2 / 766.0 MB`** (2× smaller) | Yes (in-place dequant/re-quant; reload to revert) |
+| `unsloth/Qwen3.5-2B-GGUF` | `Q4_K_M` → `auto INT4` (streaming) | `130.52 s` | **`1,646.8 / 1,664.0 MB`** | Yes (in-place dequant/re-quant; reload to revert) |
+| `unsloth/Qwen3.5-4B-GGUF` | `Q4_K_M` → `auto INT4` (streaming) | `103.37 s` | **`3,015.3 / 3,196.0 MB`** | Yes (in-place dequant/re-quant; reload to revert) |
+| `unsloth/Qwen3.5-9B-GGUF` | `Q3_K_M` → `auto INT4` + `device_map="auto"` | `230.04 s` | **`3,410.3 / 3,500.0 MB`** (`32/32` GPU blocks + CPU I/O offload + `_Int8CPULinear`) | Yes (in-place dequant/re-quant; reload to revert) |
 
 ---
 
@@ -295,7 +309,7 @@ Clean Round-6 regression & unseen benchmarks (greedy decode → re-tokenize → 
 | `OBS-19` | P3 | Frontend polish (`index.html`, `TracerPane`, `InspectorPane`, `MultiModelCanvas`, `LoadModelModal`, `SingleModelCanvas`) | Missing `/favicon.ico` (`404`), clipped `Jump to Code`, truncated pills/cards, `α`→`Α`, `graph_id` stuck on `"ens3"`, `"xor_mlp"` HF prefill, `Last Graph Run` overlap, bright minimap | Inline SVG favicon, dark minimap, ellipsis pill, `L0.out_proj` single-line cards, `graph_id` sync, lowercase `α`, clean modal reset — **4/4 Chrome PASS** | FIXED |
 | `OBS-20` | P3 | `runtime.py` / `tracer.py` | CUDA cache retained across unloads/traces | Added `gc.collect()` + `torch.cuda.empty_cache()` → idle 2B VRAM **`2,477 / 6,144 MiB`** | FIXED |
 | `AUDIT-2` | P3 | `frontend/src/App.tsx:1` | Unused default `React` import | Removed; `tsc --noUnusedLocals --noUnusedParameters` exit `0` | FIXED |
-| `OBS-4` | Info | `transformers` GGUF loader | CPU dequantization of `q4_k_m` takes `26–98 s` | Inherent to `transformers` PyTorch GGUF loader (no change) | Noted |
+| `OBS-4` | Info | GGUF loaders (`transformers` & `gguf_qwen35.py`) | CPU dequantization of `q4_k_m` takes `26–98 s` (up to `230 s` for `9B`) | In-place `int4`/`int8` GGUF quantization and streaming `gguf_qwen35.py` now cut VRAM by `2–2.2×` and fit up to `Qwen3.5-9B` on 6 GB VRAM; initial CPU dequantization remains slower than safetensors | Noted |
 
 ---
 

@@ -1,6 +1,6 @@
 # AI Workbench
 
-**A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to 4-bit quantized hybrid VLMs like Qwen3.5-2B.**
+**A local, white-box lab for opening up neural networks and editing them: from a 67-parameter XOR network to 9B 4-bit quantized hybrid VLMs and GGUFs like Qwen3.5-9B on a 6 GB GPU.**
 
 <p align="center">
   <a href="https://www.python.org/"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white"></a>
@@ -56,10 +56,10 @@ It is built for researchers, students and engineers who want to *see* how a netw
 
 - **Every number is reachable.** Zoom from a model's layers to a heatmap of one layer's weights, to a table with one row per neuron, and edit any value.
 - **Transformer surgery.** Switch heads, blocks, attention, MLPs and normalisations on and off; move, copy or delete blocks; replace attention with an LSTM or GRU and train it to imitate; resize the context, width, heads, MLP or vocabulary.
-- **Fact editing with leak checks.** Change what a model answers for a subject, then see whether the edit spread to similar subjects it never trained on.
-- **Universal open-weight loading.** Load BF16/FP32 safetensors, **4-bit NF4 / 8-bit (`bitsandbytes`)**, `device_map="auto"` GPU+CPU offloading, native PyTorch **GGUF** files, hybrid DeltaNet+Attention **VLMs** (`Qwen3.5`, `Gemma3`), `subfolder`, and opt-in `trust_remote_code` — with honest per-model `capabilities` reporting.
+- **Fact editing with leak checks.** Change what a model answers for a subject using ridge-covariance ($C^{-1}$) weighting and optional multi-layer MEMIT-style spreading (`spread_layers=1..5`), then see whether the edit spread to similar subjects it never trained on.
+- **Universal open-weight loading.** Load BF16/FP32 safetensors, **4-bit NF4 / 8-bit (`bitsandbytes`)**, `device_map="auto"` GPU+CPU offloading, native PyTorch **GGUF** files (with automatic in-place `int4`/`int8` quantization), streaming native `qwen35` GGUFs (`0.8B`–`9B`, including CPU I/O offload + `_Int8CPULinear` spill), hybrid DeltaNet+Attention **VLMs** (`Qwen3.5`, `Gemma3`), `subfolder`, and opt-in `trust_remote_code` across 14 verified Hugging Face architecture families — with honest per-model `capabilities` reporting.
 - **Find Input & Abliterate.** Search for prompts that elicit a target output via gradient-guided token search (**GCG**), and extract, tweak live, or permanently bake behavioral/refusal directions across *any* model type with held-out KL capability checks.
-- **Interpretability tools.** Neuron tracing, logit lens, causal activation patching, concept steering, sparse autoencoders (including on 4-bit models) and circuit discovery, each compared against a fair baseline.
+- **Interpretability tools.** Neuron tracing, logit lens, causal activation patching, concept steering, sparse autoencoders, and circuit discovery (including 4 built-in 8-prompt task presets) — plus quantized (`int4`/`int8`) support for weight/edge edits, widening, block layout, fact editing, SAE, and neuron-level circuits — each compared against a fair baseline.
 - **Nothing is lost.** Undo, named branches, snapshots and automatic rollback on failure.
 - **Honest measurement.** Side effects are measured on held-out sentences, circuits are compared with random circuits of the same size, and every result says how many prompts it comes from.
 - **Experiment log.** Every change is recorded with its inputs and results, and can be downloaded as a Markdown report with library versions and GPU.
@@ -110,9 +110,9 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 - **Add parts:** adapters and other parts with a strength slider, or your own PyTorch code (checked by a safety filter).
 - **Replace parts:** put an LSTM or GRU, or your own code, in place of attention or the MLP, and train it to imitate the original.
 - **Resize:** context length, width, number of heads, MLP size and vocabulary; new words start as the average word.
-- **Change a fact:** a rank-one edit to one MLP layer, keyed on the subject you name (see [below](#can-i-trust-the-numbers)).
-- **Teach it:** LoRA training on your own example sentences, scored on separate test sentences.
-- **Hugging Face:** search (with `limit`) and inspect repos (size, gating, custom code, **GGUF files**), load any open-weight causal LM, hybrid VLM (`Qwen3.5`, `Gemma3`), local folder, or `.safetensors`/`.gguf` file in BF16, FP32, **8-bit**, or **4-bit NF4** (`bitsandbytes`) with optional `device_map="auto"` offloading, `subfolder`, and opt-in `trust_remote_code`.
+- **Change a fact:** a ridge-covariance ($C^{-1}$) MLP edit with optional multi-layer MEMIT-style spreading (`spread_layers=1..5`), keyed on the subject you name (see [below](#can-i-trust-the-numbers)).
+- **Teach it:** LoRA training with gradient checkpointing for low-VRAM GPUs on your own example sentences, scored on separate test sentences.
+- **Hugging Face:** search (with `limit`) and inspect repos (size, gating, custom code, **GGUF files**), load any open-weight causal LM, hybrid VLM (`Qwen3.5`, `Gemma3`), local folder, or `.safetensors`/`.gguf` file (including native streaming `qwen35` GGUFs and automatic in-place `int4`/`int8` GGUF quantization) in BF16, FP32, **8-bit**, or **4-bit NF4** (`bitsandbytes`) with optional `device_map="auto"` offloading, `subfolder`, and opt-in `trust_remote_code`.
 
 ### 2 · Tracer: find out why
 
@@ -121,7 +121,7 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 - **Causal activation patching:** which layer (and which neurons) carries the difference between a clean and a corrupted prompt; patch every position or only the last word; average over several prompt pairs.
 - **Contrastive concept scan and steering vectors:** find a direction for a concept and push the model along it, reversibly.
 - **Sparse autoencoder:** decompose a layer into sparse features, with explained variance on held-out tokens.
-- **Circuit discovery:** Taylor attribution of edges, tested by ablation against a random circuit of the same size and on held-out prompts.
+- **Circuit discovery:** Taylor attribution of edges (or neurons on 4-bit/8-bit models), with 4 built-in 8-prompt task presets (`capitals`, `landmarks`, `antonyms`, `arithmetic`), tested by ablation against a random circuit of the same size and on held-out prompts.
 - **Find Input (`7 · Find Input`):** read-only **GCG prompt inversion** — specify a desired output (plus optional prefix, starting text, fluency weight, `min_prob`, target-word/subword banning, and ASCII filter) to discover inputs that elicit it, verified by honest decode → re-tokenize → greedy generation.
 - **Abliterate (`8 · Abliterate`):** universal directional ablation across Transformer/hybrid/VLM blocks, SSM/Mamba stacks, and non-LM PyTorch layers — extract mean-difference directions with Cohen's $d$ separation & unembedded top tokens, tweak strength ($\alpha$) live via **reversible hooks** (all precisions/devices) or **bake into weights** (float + 4-bit/8-bit dequantize/re-quantize), and verify Before vs After alongside **held-out KL drift**.
 - **Model comparison and reports:** per-layer weight differences, and Markdown reports saved with each run.
@@ -167,7 +167,7 @@ The app has five tabs (keys **1** to **5**). Switching tabs changes nothing: loa
 | `gru_recall` | GRU: remember the first of six 0/1 values | CPU, instant |
 | `gpt2` | GPT-2 Small (~124M parameters) | CPU, or a GPU with 4–8 GB |
 
-It can also load open-weight causal language models, hybrid DeltaNet+Attention VLMs (`Qwen3.5`, `Gemma3`), and native GGUF files (`llama`, `qwen2`, `qwen3`, `gemma2/3`, `mistral`, `phi3`, `gpt2`, etc.) from Hugging Face or a local folder (`source_type: "huggingface"`), plus `.safetensors` / `.pt` weight overlays. Tested across GPT-2 Small, SmolLM2-360M, `Qwen/Qwen2.5-0.5B` (NF4), `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`q4_k_m`), `Qwen/Qwen3.5-2B` (NF4), and `huihui-ai/Huihui-Qwen3.5-2B-abliterated` (NF4).
+It can also load open-weight causal language models, hybrid DeltaNet+Attention VLMs (`Qwen3.5`, `Gemma3`), and native GGUF files (`llama`, `qwen2`, `qwen3`, `qwen35`, `gemma2/3`, `mistral`, `phi3`, `gpt2`, etc.) with automatic in-place `int4`/`int8` quantization from Hugging Face or a local folder (`source_type: "huggingface"`), plus `.safetensors` / `.pt` weight overlays. Verified structurally across 14 Hugging Face architecture families and end-to-end on GPT-2 Small, SmolLM2-360M, `Qwen/Qwen2.5-0.5B` (`int4` NF4 & `int8`), `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`int4` & BF16), `Qwen/Qwen3.5-2B` (NF4), `huihui-ai/Huihui-Qwen3.5-2B-abliterated` (NF4), and `unsloth/Qwen3.5-{0.8B,2B,4B,9B}-GGUF` (`Q4_K_M`/`Q3_K_M`, fitting `9B` on a 6 GB GPU).
 
 ---
 
@@ -285,16 +285,16 @@ On macOS and Linux the interpreter is `<repo>/backend/.venv/bin/python`.
 ```mermaid
 flowchart LR
     UI["Browser UI<br/>React + React Flow"] -->|"/api, /ws"| Vite["Vite dev server<br/>adds the access token"]
-    Vite --> API["FastAPI backend<br/>token check · per-model locks · experiment log"]
+    Vite --> API["FastAPI backend<br/>token check · per-model + global GPU locks · experiment log"]
     AI["AI client<br/>Claude, Cursor, ..."] -->|stdio| MCP["mcp_server.py"]
     MCP -->|HTTP + token| API
-    API --> Engine["Engine<br/>runtime · llm · facts · teach · tracer<br/>architect · graph · merger · bridge"]
+    API --> Engine["Engine<br/>runtime · llm · gguf_qwen35 · facts · teach · tracer<br/>invert · abliterate · architect · graph · merger · bridge"]
     Engine --> Torch["PyTorch + Transformers<br/>CPU / CUDA"]
     API --> Store[("workspace/<br/>SQLite · safetensors deltas · exports")]
     API -.->|"live events"| UI
 ```
 
-- **Requests on one model take turns**, so the browser and an AI cannot edit it at the same time, while other models stay free. Loading, graphs and merging wait for every model.
+- **Requests on one model take turns**, so the browser and an AI cannot edit it at the same time, while other models stay free. Heavy CUDA jobs are serialized via a global GPU lock, idle non-quantized CUDA models auto-offload to CPU (LRU) when VRAM is tight, and loading, graphs and merging wait for every model.
 - **Changes are undoable:** each change snapshots the model state and restores it if anything fails, including running out of GPU memory, which returns a clear `503` message.
 - **Everything is local.** Models come from Hugging Face or your disk; nothing is sent elsewhere.
 
@@ -357,9 +357,10 @@ ai-workbench/
 │   │   └── engine/
 │   │       ├── runtime.py     # model sessions and their state
 │   │       ├── llm.py         # Transformer blocks, heads and parts
-│   │       ├── facts.py       # fact editing with leak checks
+│   │       ├── gguf_qwen35.py # native streaming GGUF loader for hybrid Qwen3.5 (0.8B–9B)
+│   │       ├── facts.py       # ridge-covariance & multi-layer MEMIT fact editing with leak checks
 │   │       ├── teach.py       # LoRA and imitation training
-│   │       ├── tracer.py      # tracing, patching, SAE (float + int4), circuits
+│   │       ├── tracer.py      # tracing, patching, SAE, circuits (float + int4/int8) & task presets
 │   │       ├── invert.py      # GCG prompt inversion (Find Input)
 │   │       ├── abliterate.py  # universal directional ablation (hooks + weight bake)
 │   │       ├── architect.py   # code editing, weight transfer, undo
@@ -398,13 +399,13 @@ Each part of the system has a self-check script. Run them from `backend/` with t
 | `python verify_phase2.py` | Tracer, patching, steering, SAE, circuits, reports |
 | `python verify_phase3.py` | Code editor, validation, weight transfer, precision, export |
 | `python verify_phase4.py` | Merging, strategy cards, offloading |
-| `python verify_fixes.py` | Language-model surgery, fact editing and leak checks, honest measurement, locks, GPU-memory errors, and regressions |
+| `python verify_fixes.py` | 14-architecture HF matrix, `int4`/`int8` surgery/circuits/MEMIT, `qwen35` GGUF (`v_ratio=4`, `_Int8CPULinear` spill), language-model surgery, fact editing and leak checks, honest measurement, GPU locks, GPU-memory errors, and regressions |
 | `python verify_mcp.py` | The MCP server end to end, on its own port and scratch workspace |
 | `python ../verify_ui.py` | The UI in a real browser (needs both servers running and `pip install playwright && playwright install chromium`) |
 
 The frontend type-checks and builds with `npm run build` (`npx tsc --noEmit --noUnusedLocals --noUnusedParameters`).
 
-See **[docs/TEST_RESULTS.md](docs/TEST_RESULTS.md)** for the full independent QA audit, multi-model matrix (`xor_mlp`, `mod_add_mlp`, `gpt2`, `Qwen2.5-0.5B` NF4, `Qwen2.5-1.5B-Instruct-GGUF`, `Qwen3.5-2B` NF4, `Huihui-Qwen3.5-2B-abliterated`), `Find Input` & `Abliterate` benchmarks, and defect resolution log (**138 PASS initial → 0 open P0/P1 bugs, 87 MCP tools verified, 0 app-origin HTTP 4xx/5xx in live Chrome**).
+See **[docs/TEST_RESULTS.md](docs/TEST_RESULTS.md)** for the full independent QA audit, multi-model matrix (`xor_mlp`, `mod_add_mlp`, `gpt2`, `Qwen2.5-0.5B` `int4`/`int8`, `Qwen2.5-1.5B-Instruct-GGUF`, `Qwen3.5-2B` NF4, `Huihui-Qwen3.5-2B-abliterated`, `unsloth/Qwen3.5-{0.8B,2B,4B,9B}-GGUF`, and 14 HF architecture families), `Find Input` & `Abliterate` benchmarks, Playwright DOM check, and defect resolution log (**138 PASS initial → 0 open P0/P1 bugs, 87 MCP tools verified, 0 app-origin HTTP 4xx/5xx in live Chrome**).
 
 ---
 
@@ -423,7 +424,7 @@ See **[docs/TEST_RESULTS.md](docs/TEST_RESULTS.md)** for the full independent QA
 
 ## Methods and references
 
-- Fact editing follows the idea of **ROME**: Meng et al., *Locating and Editing Factual Associations in GPT*, NeurIPS 2022.
+- Fact editing follows **ROME** (Meng et al., *Locating and Editing Factual Associations in GPT*, NeurIPS 2022) and **MEMIT** (Meng et al., *Mass-Editing Memory in a Transformer*, ICLR 2023).
 - **Activation patching / causal tracing**, as in Meng et al. (2022) and Wang et al., *Interpretability in the Wild*, 2022.
 - **Sparse autoencoders** for features: Bricken et al., *Towards Monosemanticity*, Anthropic, 2023.
 - **Logit lens**: nostalgebraist, 2020.
